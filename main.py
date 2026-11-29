@@ -934,7 +934,7 @@ def parse_dt(dt_str) -> datetime:
 
 
 async def log_visitor(user_id: int | str):
-    """Records a visitor on the master Nexa bot without failing if Supabase is unavailable."""
+    """Records a visitor on the master Nexa bot without failing if Supabase or visitors table is absent."""
     if not supabase:
         return
     try:
@@ -949,7 +949,11 @@ async def log_visitor(user_id: int | str):
             ).execute()
         )
     except Exception as e:
-        logger.debug(f"Visitor log skipped or failed: {e}")
+        err_str = str(e)
+        if "PGRST205" in err_str or "public.visitors" in err_str:
+            logger.debug("Optional 'visitors' table not present in schema; skipping visitor table upsert.")
+        else:
+            logger.debug(f"Visitor log skipped or failed: {e}")
 
 
 async def get_or_create_user_subscription(user_id: int | str) -> dict:
@@ -4107,27 +4111,53 @@ async def admin_broadcast(data: BroadcastModel, x_admin_password: str | None = H
         target_mode = (data.target or "all").strip().lower()
         recipient_ids: set[str] = set()
 
-        stores_res, subs_res, vis_res = await asyncio.gather(
+        stores_res, subs_res = await asyncio.gather(
             asyncio.to_thread(lambda: supabase.table("stores").select("owner_telegram_id").execute()),
             asyncio.to_thread(lambda: supabase.table("subscriptions").select("user_id, is_pro").execute()),
-            asyncio.to_thread(lambda: supabase.table("visitors").select("user_id").execute()),
         )
+
+        # Safely query optional 'visitors' table so missing PGRST205 table never blocks broadcasts
+        visitors_data: list[dict] = []
+        try:
+            vis_res = await asyncio.to_thread(lambda: supabase.table("visitors").select("user_id").execute())
+            visitors_data = vis_res.data or []
+        except Exception as vis_err:
+            err_msg = str(vis_err)
+            if "PGRST205" in err_msg or "public.visitors" in err_msg:
+                logger.info("ℹ️ Optional 'visitors' table not found in schema cache; collecting recipients from stores, subscriptions, leads & partners.")
+            else:
+                logger.warning(f"⚠️ Visitors table query warning during broadcast: {vis_err}")
+
+        # Also gather known Telegram user IDs from leads/partners when available as additional reach
+        if target_mode in ("all", "visitors", "users"):
+            for table_name, col_name in (("leads", "visitor_telegram_id"), ("partners", "partner_id")):
+                try:
+                    extra_res = await asyncio.to_thread(lambda tbl=table_name, col=col_name: supabase.table(tbl).select(col).execute())
+                    for row in (extra_res.data or []):
+                        val = str(row.get(col_name) or "").strip()
+                        if val.isdigit():
+                            recipient_ids.add(val)
+                except Exception:
+                    pass
 
         if target_mode in ("all", "owners", "stores"):
             for s in (stores_res.data or []):
-                if s.get("owner_telegram_id"):
-                    recipient_ids.add(str(s["owner_telegram_id"]).strip())
+                uid_val = str(s.get("owner_telegram_id") or "").strip()
+                if uid_val.isdigit():
+                    recipient_ids.add(uid_val)
 
         if target_mode in ("all", "pro", "vip"):
             for sub in (subs_res.data or []):
                 if target_mode == "all" or bool(sub.get("is_pro")):
-                    if sub.get("user_id"):
-                        recipient_ids.add(str(sub["user_id"]).strip())
+                    uid_val = str(sub.get("user_id") or "").strip()
+                    if uid_val.isdigit():
+                        recipient_ids.add(uid_val)
 
         if target_mode in ("all", "visitors", "users"):
-            for v in (vis_res.data or []):
-                if v.get("user_id"):
-                    recipient_ids.add(str(v["user_id"]).strip())
+            for v in visitors_data:
+                uid_val = str(v.get("user_id") or "").strip()
+                if uid_val.isdigit():
+                    recipient_ids.add(uid_val)
 
         sent_count = 0
         broadcast_text = (
