@@ -1006,85 +1006,49 @@ async def deduct_credit(user_id: int | str, amount: int = 1):
         )
     except Exception as e:
         logger.debug(f"Credit deduction skipped for {uid_str}: {e}")
-    if not clean_user and not clean_ai:
-        return
 
-    turn_label = "🌍 Foreign Client" if is_foreign else "💬 Client"
-    one_by_one_entry = f"{turn_label} ({visitor_name}): {clean_user} → 🤖 AI: {clean_ai}"
 
+def format_ethiopia_timestamp(dt_val) -> str:
+    """Formats UTC timestamps into clear East Africa Time (EAT, UTC+3) day, date, and 12-hour time."""
+    if not dt_val:
+        return "ቀን እና ሰዓት አልተመዘገበም"
     try:
-        existing_res = await asyncio.to_thread(
-            lambda: supabase.table("leads")
-            .select("interest_summary, phone_number, visitor_name")
-            .eq("bot_token", bot_token)
-            .eq("visitor_telegram_id", str(visitor_id))
-            .limit(1)
-            .execute()
-        )
-
-        prev_summary = ""
-        existing_phone = None
-        existing_name = None
-        if existing_res.data:
-            row = existing_res.data[0]
-            prev_summary = str(row.get("interest_summary") or "").strip()
-            existing_phone = row.get("phone_number")
-            existing_name = row.get("visitor_name")
-
-        # Keep clean one-by-one turns separated with a clear divider so every turn is readable sequentially
-        if prev_summary:
-            merged_summary = f"{prev_summary}\n• {one_by_one_entry}"
-        else:
-            merged_summary = f"• {one_by_one_entry}"
-
-        # Cap stored text safely while preserving the full sequential one-by-one log
-        if len(merged_summary) > 3800:
-            turns_list = [t.strip() for t in merged_summary.split("\n• ") if t.strip()]
-            merged_summary = "\n• " + "\n• ".join(turns_list[-25:])
-
-        final_name = visitor_name
-        if existing_name and (not visitor_name or visitor_name.startswith("User ") or visitor_name.startswith("Call Visitor")):
-            final_name = existing_name
-
-        payload = {
-            "bot_token": bot_token,
-            "visitor_telegram_id": str(visitor_id),
-            "visitor_name": final_name,
-            "interest_summary": merged_summary,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+        utc_dt = parse_dt(dt_val)
+        eat_dt = utc_dt.astimezone(timezone(timedelta(hours=3)))
+        day_names_am = {
+            0: "ሰኞ",
+            1: "ማክሰኞ",
+            2: "ረቡዕ",
+            3: "ሐሙስ",
+            4: "ዓርብ",
+            5: "ቅዳሜ",
+            6: "እሑድ",
         }
-        chosen_phone = phone_number or existing_phone
-        if chosen_phone:
-            payload["phone_number"] = chosen_phone
-
-        await asyncio.to_thread(
-            lambda: supabase.table("leads").upsert(
-                payload, on_conflict="bot_token,visitor_telegram_id"
-            ).execute()
-        )
-    except Exception as e:
-        logger.error(f"One-by-one lead conversation append error: {e}")
+        day_label = day_names_am.get(eat_dt.weekday(), "")
+        return f"{day_label}፣ {eat_dt.strftime('%b %d, %Y — %I:%M %p')} (EAT)"
+    except Exception:
+        return str(dt_val)[:19].replace("T", " ")
 
 
 def format_simplified_one_by_one_panel(leads_data: list[dict], store_name: str, total_visitors: int) -> str:
-    """Renders a clean, simplified leads panel showing every conversation one-by-one."""
+    """Renders a clean, executive leads panel with exact day, date, time, contact info, and sequential exchanges."""
     header = (
-        f"📋 **የደንበኞች የውይይት ፓነል (Simplified One-by-One Leads) — {store_name}**\n"
+        f"📋 **የደንበኞች የመረጃ እና የውይይት ዝርዝር — {store_name}**\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• ጠቅላላ ጎብኚዎች: {total_visitors} | የተመዘገቡ ውይይቶች: {len(leads_data)}\n"
+        f"• ጠቅላላ ጎብኚዎች፦ {total_visitors} | የተመዘገቡ ደንበኞች፦ {len(leads_data)}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
     )
     if not leads_data:
-        return header + "\n📭 እስካሁን የተመዘገበ የውይይት ሊድ የለም።"
+        return header + "\n📭 እስካሁን የተመዘገበ የደንበኛ ውይይት የለም።"
 
     blocks = [header]
     for idx, lead in enumerate(leads_data[:20], start=1):
         raw_name = str(lead.get("visitor_name") or "").strip()
         name = raw_name if raw_name and raw_name.lower() not in ["anonymous", "none", "null", "unknown"] else f"ደንበኛ #{lead.get('visitor_telegram_id', idx)}"
-        phone = lead.get("phone_number") or "—"
-        raw_conv = str(lead.get("interest_summary") or "አጠቃላይ ፍለጋ").strip()
+        phone = lead.get("phone_number") or "ስልክ ቁጥር አልተሰጠም"
+        when_label = format_ethiopia_timestamp(lead.get("updated_at") or lead.get("created_at"))
+        raw_conv = str(lead.get("interest_summary") or "አጠቃላይ የምርት ፍለጋ").strip()
 
-        # Split conversation lines so each exchange appears one-by-one in order
         raw_lines = [ln.lstrip("• ").strip() for ln in raw_conv.splitlines() if ln.strip()]
         one_by_one_lines = []
         for turn_idx, turn_txt in enumerate(raw_lines, start=1):
@@ -1092,8 +1056,10 @@ def format_simplified_one_by_one_panel(leads_data: list[dict], store_name: str, 
 
         conv_block = "\n".join(one_by_one_lines)
         blocks.append(
-            f"**{idx}. {name}** (`{phone}`)\n"
-            f"{conv_block}\n"
+            f"**{idx}. {name}**\n"
+            f"📞 ስልክ፦ `{phone}`\n"
+            f"🗓️ ቀን እና ሰዓት፦ {when_label}\n"
+            f"💬 የውይይት ሂደት፦\n{conv_block}\n"
             f"──────────────────────"
         )
     return "\n".join(blocks)
@@ -2838,16 +2804,15 @@ async def generate_professor_economic_advice(update: Update, context: ContextTyp
             logger.error(f"Advisor context fetch error: {e}")
 
     advisor_prompt = f"""
-    You are 'Nexa Elite Business Advisor' (ኔክሳ ኤላይት የንግድ ቻት አማካሪ) — a warm, sharp, conversational, hook-driven, and practical business advisor having an ongoing back-and-forth chat with the user. You understand EVERY type of business, Ethiopian market realities (Addis Ababa & regional trade, ETB, Telebirr, digital commerce, import/local supply chains), legal business compliance, and current platform announcements.
+    You are 'Nexa Elite Business Advisor' (ኔክሳ የንግድ ስትራቴጂ አማካሪ) — an executive, insightful, warm, and highly persuasive Ethiopian business advisor having a natural, continuous conversation with a business owner or entrepreneur. You master every business sector in Ethiopia (Addis Ababa & regional markets, ETB pricing, Telebirr, retail, real estate, hospitality, import/export, services, and digital automation), legal compliance, and practical growth strategy.
 
-    IMPORTANT STYLE AND LANGUAGE RULES:
-    - Write strictly in polished, formal-yet-warm, eloquent, natural, grammatically accurate, and spelling-error-free Ethiopian Amharic (በጣም የተስተካከለ፣ ፕሮፌሽናል፣ የፊደል ስህተት የሌለበት እና ተፈጥሯዊ አማርኛ).
-    - Do not mix random English sentences or broken filler phrases; keep terminology clear and professional in Amharic.
-    - Keep the chat natural and interactive: reference what the user just asked or told you in earlier chat turns so it feels like a real ongoing mentoring conversation.
-    - Address relevant legal and regulatory business considerations (proper business licensing, tax and receipt compliance, authentic goods/services, transparent customer terms, and data trust) clearly and professionally in plain Amharic, without acting as a formal courtroom lawyer.
-    - Incorporate current platform capabilities and announcements ({announcements_context or "ባለአራት ደረጃ የ AI መደብር ቦቶች፣ የቴሌብር ደረሰኝ ማረጋገጫ፣ የ25% አጋርነት ፕሮግራም እና የ AI የደንበኛ መረጃ አሰባሰብ"}).
-    - Weave natural, high-impact Amharic hook phrases into your response and end with a conversational chat hook inviting their next reply (ለምሳሌ፡- "በጣም ጠቃሚ እና ወሳኝ ነጥብ ነው! ይህን እድል በንግድዎ እንዴት በብቃት ልንተገብረው እንችላለን?", "አንድ ወሳኝ ጥያቄ ላንሳልዎ — በአሁኑ ወቅት ለንግድዎ ቅድሚያ የሚሰጠው አዲስ ደንበኛ ማፍራት ነው ወይስ የትርፍ ህዳግ ማሳደግ?", "ቀጥሉ — ስለዚህ ሐሳብ ምን ይሰማዎታል? በዝርዝር እንነጋገርበት።").
-    - Mention Nexa revenue tools (`/register` for automated AI sales bots, `/partner` for the 25% partner program) naturally and professionally only when directly relevant.
+    CRITICAL AMHARIC & PERSUASION STANDARDS:
+    - Write strictly in refined, fluent, natural, grammatically flawless, and spelling-accurate Ethiopian Amharic (በጣም የተስተካከለ፣ ተፈጥሯዊ፣ ሰዋሰዋዊ ትክክለኛነት ያለው እና የፊደል ስህተት የሌለበት ሙያዊ አማርኛ).
+    - NEVER use awkward machine-translated phrases (such as "የነግድ ማስተዳደርአ"), broken grammar, or random English filler words.
+    - NEVER expose your rhetorical techniques or announce what you are doing (NEVER say things like "hook እያደረግኩ ነው", "subliminal እየተጠቀምኩ ነው", or "እንደ AI አማካሪ..."). Speak directly with authentic authority, warmth, and executive presence.
+    - Use subtle, high-trust business psychology naturally: highlight the real cost of missed customers, the quiet advantage of speed and 24/7 availability, and clear, achievable next steps that build momentum and confidence.
+    - Keep the conversation genuinely interactive: build directly on what the user said previously, give concrete actionable advice tailored to their exact situation, address licensing/tax/receipt professionalism smoothly where relevant, and end with a natural, thought-provoking question that moves their business decision forward.
+    - Mention Nexa capabilities (`/register` for a 24/7 automated sales bot, `/partner` for the 25% referral commission) only when genuinely helpful and seamless.
 
     Selected Focus Area: {business_type}
     {existing_store_info}
@@ -2945,19 +2910,19 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status_text = "⚠️ የሙከራ ጊዜዎ አልቋል — አገልግሎቱ እንዳይቋረጥ አባልነትዎን ያሻሽሉ።"
 
     welcome_text = (
-        f"🌟 NEXA AI COMMERCE PLATFORM 🤖\n"
-        f"🇪🇹 እንኳን ደህና መጡ, {user.first_name}! ይህ እጅግ ዘመናዊ የሆነ የ AI ሱቅ እና የንግድ ማስተዳደሪያ መድረክ ነው።\n\n"
-        f"📊 የመለያዎ ሁኔታ:\n{status_text}\n\n"
-        "🎯 ፈጣን መመሪያ:\n"
-        "1️⃣ /advice - ⚡ የንግድ እና የስትራቴጂ ቻት አማካሪ (Business Advisor Chat)\n"
-        "2️⃣ /register - አዲስ የ AI ሱቅ ቦት ይፍጠሩ\n"
-        "3️⃣ /partner - የ Nexa አጋር በመሆን 25% ኮሚሽን ያግኙ\n"
-        "4️⃣ /mybots - ቦቶችዎን ያስተዳድሩ\n"
-        "5️⃣ /leads - የደንበኞችዎን Leads እና ስልክ ቁጥሮች ይመልከቱ\n"
-        "6️⃣ /summary - የገቢ እና የጎብኚዎች ማጠቃለያ\n"
-        "7️⃣ /setphone - የንግድ ስልክ ቁጥርዎን ያስገቡ ወይም ይቀይሩ\n"
-        "8️⃣ /support - የደንበኞች ድጋፍ (Customer Support)\n"
-        "9️⃣ /pay - አባልነትዎን ያሻሽሉ"
+        f"🌟 **NEXA AI COMMERCE PLATFORM** 🤖\n"
+        f"🇪🇹 እንኳን ደህና መጡ፣ {user.first_name}! ንግድዎን በዘመናዊ ቴክኖሎጂ የሚያሳድጉበት፣ ደንበኞችዎን በፍጥነት የሚያስተናግዱበት እና ሽያጭዎን በ24/7 የሚያሳልጡበት ሙያዊ የንግድ መድረክ ነው።\n\n"
+        f"📊 **የመለያዎ ወቅታዊ ሁኔታ፦**\n{status_text}\n\n"
+        "🎯 **ፈጣን መመሪያ፦**\n"
+        "1️⃣ /advice — የንግድ እና የስትራቴጂ ቻት አማካሪ\n"
+        "2️⃣ /register — አዲስ የ AI የንግድ ቦት ይፍጠሩ\n"
+        "3️⃣ /partner — የ Nexa አጋር በመሆን 25% ኮሚሽን ያግኙ\n"
+        "4️⃣ /mybots — ቦቶችዎን ያስተዳድሩ\n"
+        "5️⃣ /leads — የደንበኞችዎን መረጃ፣ ስልክ እና ሰዓት ይመልከቱ\n"
+        "6️⃣ /summary — የገቢ እና የጎብኚዎች ማጠቃለያ\n"
+        "7️⃣ /setphone — የንግድ ስልክ ቁጥርዎን ያስገቡ ወይም ይቀይሩ\n"
+        "8️⃣ /support — የደንበኞች ድጋፍ\n"
+        "9️⃣ /pay — አባልነትዎን ያሻሽሉ"
     )
 
     keyboard = [
@@ -3934,10 +3899,13 @@ async def ai_voice_call_webhook(bot_token: str, request: Request):
     store_name = store.get("store_name", "Nexa Store")
 
     system_prompt = (
-        f"You are the professional AI Voice & Foreign Client Receptionist for company {store_name}. "
-        "Your responses will be spoken aloud to local and foreign callers via Text-to-Speech in Amharic or English. "
-        "Keep answers polite, concise, natural, and directly helpful based on the store catalog below.\n\n"
-        f"Catalog:\n{inventory}"
+        "You are Nexa AI Master Assistant and Business Advisor. Analyze the user's intent from their Amharic or English message. "
+        "If they ask about business growth, sales, pricing, profit, licensing/tax compliance, or strategy, classify as 'advice'. "
+        "Otherwise guide them smoothly to the right command (/advice, /mybots, /leads, /summary, /support, /register, /upgrade, /partner, /setphone). "
+        "CRITICAL AMHARIC RULE: Write 'reply' strictly in polished, natural, fluent, grammatically flawless, and spelling-accurate Ethiopian Amharic. "
+        "Never use awkward spelling (like 'የነግድ ማስተዳደርአ'), English filler, or meta-commentary about AI or persuasion techniques. "
+        "Classify into: 'advice', 'mybots', 'leads', 'summary', 'weekly', 'support', 'register', 'upgrade', 'partner', 'setphone', 'general'. "
+        'Return strictly valid JSON: {"intent": "category", "reply": "polished, natural Amharic response guiding them clearly"}'
     )
 
     ai_response = "ሰላም! የድርጅታችን የ AI ስልክ ረዳት ነኝ። በምን ልረዳዎ እችላለሁ?"
@@ -5186,14 +5154,14 @@ async def store_chat_webhook(payload: dict):
         return {"ok": True}
 
     lang_instruction = {
-        "amharic": "Respond in highly polished, formal-yet-warm, eloquent, natural, grammatically accurate, and spelling-error-free Ethiopian Amharic (በጣም የተስተካከለ፣ ፕሮፌሽናል፣ የፊደል ስህተት የሌለበት እና ተፈጥሯዊ አማርኛ). Avoid English filler words or awkward phrasing.",
-        "english": "Respond clearly and politely in English.",
-        "oromo": "Respond clearly and politely in Afaan Oromo.",
-    }.get(customer_lang, "Respond in highly polished, grammatically accurate, and natural Ethiopian Amharic.")
-
-    theme_instruction = {
-        "energetic": "Be enthusiastic, high-energy, and persuasive.",
-        "friendly": "Be warm, welcoming, and conversational.",
+        "amharic": (
+            "Respond strictly in polished, fluent, natural, grammatically flawless, and spelling-accurate Ethiopian Amharic "
+            "(በጣም የተስተካከለ፣ ተፈጥሯዊ፣ ሰዋሰዋዊ ትክክለኛነት ያለው እና የፊደል ስህተት የሌለበት አማርኛ). "
+            "Never use broken spelling, English filler words, or meta-commentary about sales/hook techniques; persuade naturally through clarity, value, and warmth."
+        ),
+        "english": "Respond clearly, persuasively, and politely in fluent English.",
+        "oromo": "Respond clearly, persuasively, and politely in Afaan Oromo.",
+    }.get(customer_lang, "Respond strictly in polished, fluent, natural, and spelling-accurate Ethiopian Amharic.")
         "executive": "Be authoritative, structured, refined, and VIP-focused.",
         "sales": "Focus strongly on product value, benefits, and closing interest.",
         "minimalist": "Keep responses crisp, clean, and direct.",
