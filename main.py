@@ -4070,9 +4070,10 @@ async def admin_update_status(data: StatusUpdateModel, x_admin_password: str | N
                         json={
                             "chat_id": int(target_uid),
                             "text": (
+                                f"🎉 **Your level is upgraded!**\n"
                                 f"🔄 **የመለያዎ ወይም የቦትዎ ሁኔታ በአስተዳዳሪው ተቀይሯል!**\n"
-                                f"• አዲስ ሁኔታ (Status): **{status_norm or ('PRO VIP' if is_pro_val else 'Updated')}**\n"
-                                f"• ደረጃ (Tier): **Tier {effective_tier}**"
+                                f"• Upgraded Level / Tier: **Tier {effective_tier}**\n"
+                                f"• Status: **{status_norm or ('PRO VIP' if is_pro_val else 'Updated')}**"
                             ),
                             "parse_mode": "Markdown",
                         },
@@ -4087,6 +4088,8 @@ async def admin_update_status(data: StatusUpdateModel, x_admin_password: str | N
 
         return {
             "status": "success",
+            "message": f"Your level is upgraded to Tier {tier_val if tier_val is not None else 'updated'}.",
+            "level_upgraded_message": f"Your level is upgraded to Tier {tier_val if tier_val is not None else 'updated'}.",
             "user_id": target_uid,
             "bot_token": target_bot,
             "updated_status": status_norm or ("pro" if is_pro_val else "updated"),
@@ -4251,48 +4254,68 @@ async def admin_record_affiliate_payout(data: AffiliatePayoutModel, x_admin_pass
 
 @app.post("/admin/support-reply")
 async def admin_support_reply(data: SupportReplyModel, x_admin_password: str | None = Header(None)):
+    """Sends a direct Telegram reply to a support ticket user and marks the ticket resolved without failing on schema/ID quirks."""
     if not verify_admin_pwd(data.pwd, x_admin_password):
         return {"status": "error", "message": "Unauthorized password"}
 
-    if supabase:
+    clean_reply = (data.reply or "").strip()
+    if not clean_reply:
+        return {"status": "error", "message": "Reply message cannot be empty"}
+
+    if supabase and data.ticket_id is not None and str(data.ticket_id).strip():
         try:
             await asyncio.to_thread(
                 lambda: supabase.table("support_tickets").update({
-                    "admin_reply": data.reply,
+                    "admin_reply": clean_reply,
                     "status": "resolved",
                 }).eq("id", data.ticket_id).execute()
             )
         except Exception as e:
-            logger.error(f"Support reply DB update error: {e}")
+            logger.warning(f"Support reply DB update warning (continuing to send Telegram reply): {e}")
 
-    if not http_client or not TELEGRAM_BOT_TOKEN:
-        return {"status": "error", "message": "Telegram bot token or HTTP client unavailable"}
+    if not TELEGRAM_BOT_TOKEN:
+        return {"status": "error", "message": "Telegram bot token is not configured"}
+
+    client = http_client
+    owns_client = False
+    if client is None:
+        client = httpx.AsyncClient(timeout=15.0)
+        owns_client = True
 
     try:
         reply_msg = (
             f"🎧 **NEXA CUSTOMER SUPPORT REPLY**\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"{data.reply}\n"
+            f"{clean_reply}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"✨ አስተያየትዎ ወይም ጥያቄዎ ተመልሷል። እናመሰግናለን!"
         )
-        await http_client.post(
+        tg_resp = await client.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
             json={
-                "chat_id": int(data.user_id),
+                "chat_id": int(str(data.user_id).strip()),
                 "text": reply_msg,
                 "parse_mode": "Markdown",
             },
         )
+        tg_data = tg_resp.json() if tg_resp.content else {}
+        if tg_resp.status_code != 200 or not tg_data.get("ok", True):
+            err_desc = tg_data.get("description") or f"Telegram HTTP {tg_resp.status_code}"
+            logger.error(f"Support Telegram API error: {err_desc}")
+            return {"status": "error", "message": f"Telegram delivery failed: {err_desc}"}
     except Exception as e:
         logger.error(f"Support Telegram notification error: {e}")
         return {"status": "error", "message": str(e)}
+    finally:
+        if owns_client:
+            await client.aclose()
 
     return {"status": "success", "message": "Support reply sent successfully"}
 
 
 @app.post("/admin/sync-tier")
 async def sync_tier(data: TierSyncModel, x_admin_password: str | None = Header(None)):
+    """Upgrades a user's/store's tier, notifies them with 'Your level is upgraded', and returns the upgraded tier details."""
     if not verify_admin_pwd(data.pwd, x_admin_password):
         return {"status": "error", "message": "Unauthorized password"}
 
@@ -4322,9 +4345,11 @@ async def sync_tier(data: TierSyncModel, x_admin_password: str | None = Header(N
             logger.error(f"Sync tier DB error: {e}")
             return {"status": "error", "message": str(e)}
 
+    tier_name = TIER_CONFIG.get(tier, TIER_CONFIG[1])["name"] if tier > 0 else f"Tier {tier}"
+    level_upgraded_text = f"Your level is upgraded to {tier_name} (Tier {tier}) for {months} month(s)."
+
     if TELEGRAM_BOT_TOKEN:
         try:
-            tier_name = TIER_CONFIG.get(tier, TIER_CONFIG[1])["name"] if tier > 0 else "Free Tier (Level 0)"
             tier4_url_block = ""
             if tier >= 4 and supabase:
                 try:
@@ -4339,12 +4364,12 @@ async def sync_tier(data: TierSyncModel, x_admin_password: str | None = Header(N
                 except Exception:
                     pass
             alert_text = (
-                f"⚡ **የአካውንትዎ Tier እና የቆይታ ጊዜ በአስተዳዳሪው ተሻሽሏል!**\n\n"
-                f"• አዲስ ዕቅድ: **{tier_name} (Level {tier})**\n"
-                f"• የቆይታ ጊዜ: **{months} ወር(ዎች)**\n"
-                f"• የሚያበቃበት ቀን: `{expires_at.strftime('%Y-%m-%d %H:%M UTC')}`\n"
+                f"⚡ **Your level is upgraded!**\n"
+                f"• Upgraded Tier: **{tier_name} (Tier {tier})**\n"
+                f"• Duration: **{months} month(s)**\n"
+                f"• Expires: `{expires_at.strftime('%Y-%m-%d %H:%M UTC')}`\n"
                 f"{tier4_url_block}\n"
-                f"🚀 አሁን የ Nexa AI አገልግሎቶች በአዲሱ ደረጃ በሥራ ላይ ውለዋል!"
+                f"🚀 የ Nexa AI አገልግሎቶች በአዲሱ ደረጃ በሥራ ላይ ውለዋል!"
             )
             async with httpx.AsyncClient(timeout=10.0) as client:
                 await client.post(
@@ -4358,55 +4383,15 @@ async def sync_tier(data: TierSyncModel, x_admin_password: str | None = Header(N
         except Exception as tg_err:
             logger.error(f"Tier sync Telegram notification error: {tg_err}")
 
-    return {"status": "success", "message": f"Successfully synced user {user_id_str} to Tier {tier} for {months} month(s)."}
-
-
-@app.post("/admin/send-message")
-async def send_direct_message(data: DirectChatModel, x_admin_password: str | None = Header(None)):
-    if not verify_admin_pwd(data.pwd, x_admin_password):
-        return {"status": "error", "message": "Unauthorized password"}
-    if not http_client or not TELEGRAM_BOT_TOKEN:
-        return {"status": "error", "message": "Telegram bot token or HTTP client unavailable"}
-    try:
-        await http_client.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": int(data.chat_id),
-                "text": f"📩 **ADMIN MESSAGE**\n\n{data.message}",
-                "parse_mode": "Markdown",
-            },
-        )
-        return {"status": "success", "message": "Message sent via bot"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
-# -------------------------------------------------------------------
-# Button, Receipt & Master Message / Voice Handlers
-# -------------------------------------------------------------------
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    if query.data == "business_advice_menu":
-        await business_advice_command(update, context)
-    elif query.data == "reset_advice_chat":
-        context.user_data["advice_history"] = []
-        context.user_data["advice_step"] = "mentoring_active"
-        await query.message.reply_text(
-            "🧹 **የንግድ አማካሪ ቻት ታሪክ ተጸድቷል።**\n\nአዲስ ሐሳብ ወይም ጥያቄዎን በቀጥታ ይጻፉልኝ — በደስታ እንነጋገራለን!",
-            parse_mode="Markdown",
-        )
-    elif query.data.startswith("adv_type_"):
-        type_map = {
-            "adv_type_retail": "🛍️ ችርቻሮ / ሱቅ / ኢ-ኮሜርስ (Retail & E-Commerce)",
-            "adv_type_realestate": "🏡 ሪል እስቴት / ኮንስትራክሽን (Real Estate & Property)",
-            "adv_type_hospitality": "🍽️ ካፌ / ሬስቶራንት / ሆቴል (Food & Hospitality)",
-            "adv_type_services": "💼 አገልግሎት / ኤጀንሲ / ቴክኖሎጂ (Services & Tech)",
-            "adv_type_legal": "⚖️ የንግድ ሕጋዊነት፣ ፈቃድ እና ግብር (Legal & Compliance)",
-            "adv_type_startup": "🌱 አዲስ ንግድ ጀማሪ (New Startup Business)",
-            "adv_type_investor": "💡 ሐሳብ እና ካፒታል አጠቃቀም (Ideas & Capital)",
-        }
+    return {
+        "status": "success",
+        "message": level_upgraded_text,
+        "level_upgraded_message": level_upgraded_text,
+        "user_id": user_id_str,
+        "plan_tier": tier,
+        "tier_name": tier_name,
+        "months": months,
+    }
         chosen_label = type_map.get(query.data, "ሁሉም የንግድ ዘርፎች")
         await ask_business_situation(update, context, chosen_label)
     elif query.data in ["buy_pro", "upgrade", "pay"]:
@@ -4672,8 +4657,7 @@ async def handle_master_message(update: Update, context: ContextTypes.DEFAULT_TY
                         f"🎧 **NEW SUPPORT TICKET**\n\n"
                         f"• Sender: **{full_name_str}** ({username_str})\n"
                         f"• Telegram ID: `{user_id}`\n"
-                        f"• Question: {ticket_msg}\n\n"
-                        f"Reply directly from your Web Admin App ({NETLIFY_DASHBOARD_URL})."
+                        f"• Question: {ticket_msg}"
                     ),
                     parse_mode="Markdown",
                 )
