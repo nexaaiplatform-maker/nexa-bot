@@ -4392,6 +4392,31 @@ async def sync_tier(data: TierSyncModel, x_admin_password: str | None = Header(N
         "tier_name": tier_name,
         "months": months,
     }
+
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles inline keyboard button callbacks across the Nexa Master Bot."""
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+
+    type_map = {
+        "adv_type_retail": "🛍️ ችርቻሮ / ሱቅ / ኢ-ኮሜርስ",
+        "adv_type_realestate": "🏡 ሪል እስቴት / ኮንስትራክሽን",
+        "adv_type_hospitality": "🍽️ ካፌ / ሬስቶራንት / ሆቴል",
+        "adv_type_services": "💼 አገልግሎት / ኤጀንሲ / ቴክ",
+        "adv_type_legal": "⚖️ የንግድ ሕጋዊነት (ፈቃድ/ግብር)",
+        "adv_type_investor": "💡 ሐሳብ እና ካፒታል አጠቃቀም",
+    }
+
+    if query.data == "business_advice_menu":
+        await business_advice_command(update, context)
+    elif query.data == "reset_advice_chat":
+        context.user_data.pop("advice_history", None)
+        context.user_data["advice_step"] = "mentoring_active"
+        await business_advice_command(update, context)
+    elif query.data in type_map:
         chosen_label = type_map.get(query.data, "ሁሉም የንግድ ዘርፎች")
         await ask_business_situation(update, context, chosen_label)
     elif query.data in ["buy_pro", "upgrade", "pay"]:
