@@ -128,9 +128,9 @@ TIER_CONFIG = {
         "credits": 999999,
     },
     4: {
-        "name": "Tier 4 (AI Voice Concierge)",
+        "name": "Tier 4 (Foreign Client English Voice Concierge)",
         "price": 7000,
-        "features": "Everything in VIP + Foreign Client Global Communication, Live AI Voice Calls, Custom Phone Number Integration, Real-time STT/TTS in Amharic & International Languages",
+        "features": "Everything in VIP + Contact Your Foreign Clients Globally, Fluent English AI Voice Concierge, Live AI Voice Calls & Custom Phone Number Integration",
         "allows_photos": True,
         "allows_videos": True,
         "allows_voice": True,
@@ -1273,7 +1273,7 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
 
     tier_num = int(store.get("plan_tier") or 1)
     if tier_num < 4:
-        return {"status": "error", "message": "Tier 4 is required for AI Voice & Foreign Client Concierge"}
+        return {"status": "error", "message": "Tier 4 is required for Foreign Client English AI Voice Concierge"}
     if store.get("voice_ai_active") is False:
         return {"status": "error", "message": "Voice AI is paused"}
 
@@ -1282,23 +1282,15 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     inventory_data = str(store.get("inventory_data") or "")
     merchant_phone = str(store.get("business_phone") or store.get("owner_phone") or phone)
 
-    foreign_client = is_foreign_phone_or_client(
-        raw_phone=caller_phone_input or phone,
-        language=lang,
-        raw_text=spoken_text,
-    )
-
-    lang_directive = {
-        "amharic": "በጣም የዳበረ፣ ሰዋሰዋዊ ትክክለኛነት ያለው፣ የፊደል ስህተት የሌለበት እና ተፈጥሯዊ አማርኛ ተጠቀም።",
-        "english": "Respond clearly, concisely, and directly in natural English with zero filler or fluff.",
-        "oromo": "Afaan Oromootiin gabaabsee ifaan deebisi.",
-    }.get(lang, "Respond clearly, concisely, and directly in natural English with zero filler or fluff.")
+    # Tier 4 live call concierge operates strictly in fluent English for foreign & global clients
+    lang = "english"
+    foreign_client = True
 
     system_prompt = f"""
-    You are the Tier 4 AI Voice & Foreign Client Concierge for {store_name} ONLY.
+    You are the Tier 4 Foreign Client English AI Voice Concierge for {store_name} ONLY.
+    Speak and respond strictly in polished, warm, fluent, natural English.
     Answer strictly from THIS store's exact catalog and exact phone number below. Never invent prices, items, or phone numbers, and never mix other stores.
-    Language Rule: {lang_directive}
-    Keep replies thorough, helpful, and natural for a live voice call (around 3 to 5 clear, well-paced sentences with helpful details from the catalog and clear next steps).
+    Keep replies thorough, helpful, and natural for a live English voice call (around 3 to 5 clear, well-paced sentences with helpful details from the catalog and clear next steps).
     If the caller has not shared their name or phone number yet, ask for it briefly once when helpful.
 
     Exact Store Phone: {merchant_phone}
@@ -1307,14 +1299,12 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     """
 
     reply_text = (
-        "Hello! Welcome to our AI Concierge. How may I assist you today, and could you share your name and contact details?"
-        if foreign_client or lang == "english"
-        else "ሰላም! የድርጅታችን የ AI ስልክ ረዳት ነኝ። በምን ልረዳዎ እችላለሁ? ስምዎን እና ስልክ ቁጥርዎንም ቢነግሩኝ ደስ ይለኛል።"
+        f"Hello! Welcome to {store_name}'s English AI Voice Concierge. How may I assist you today, and could you share your name and contact number?"
     )
     if _has_any_llm_key():
         try:
             reply_text = await generate_ai_text(
-                prompt=spoken_text or "Greet the caller and ask how we can help.",
+                prompt=spoken_text or "Greet the foreign client warmly in English and ask how we can help.",
                 system_instruction=system_prompt,
                 history_messages=history_messages[-6:],
                 temperature=0.5,
@@ -3131,11 +3121,11 @@ async def upgrade_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"  _(Advanced AI, Photo Catalogs, Priority Leads)_\n\n"
         f"• **Tier 3 (Enterprise VIP)**: 5,000 ብር / ወር\n"
         f"  _(Unlimited AI, Full Photo & Video Streaming, VIP Concierge)_\n\n"
-        f"• **Tier 4 (AI Voice & Foreign Client Concierge)**: 7,000 ብር / ወር\n"
-        f"  _(Foreign Client Global Communication, Live AI Voice Calls & Automated Phone Receptionist in Amharic & English)_\n\n"
+        f"• **Tier 4 (Foreign Client English AI Voice Concierge)**: 7,000 ብር / ወር\n"
+        f"  _(Contact Your Foreign Clients Globally — Fluent English AI Voice Calls & Automated Receptionist, English Only)_\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"✨ **ለምን ወደ Tier 4 AI Voice ያሻሽላሉ?**\n"
-        f"የድርጅትዎን ስልክ ቁጥር ከ Nexa AI ጋር በማገናኘት የውጭ አገር እና የሀገር ውስጥ ደንበኞችዎ ሲደውሉ AI ድምጽ ረዳቱ በንግድዎ ካታሎግ መሰረት በቀጥታ በስልክ ያነጋግሯቸዋል!\n\n"
+        f"✨ **ለምን ወደ Tier 4 Foreign Client English Voice ያሻሽላሉ?**\n"
+        f"የውጭ አገር ደንበኞችዎን (Foreign Clients) በቀጥታ ያግኙ! AI ድምጽ ረዳቱ በጣም በጠራ እና ተፈጥሯዊ **እንግሊዝኛ (Fluent English)** በንግድዎ ካታሎግ መሰረት በስልክ ያነጋግሯቸዋል!\n\n"
         f"እባክዎ ክፍያ ለመፈጸም ከታች ካሉት ዕቅዶች አንዱን ይምረጡ:"
     )
 
@@ -3143,7 +3133,7 @@ async def upgrade_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("🥉 Tier 1: Starter (1,000 ብር / ወር)", callback_data="tier_pay_1")],
         [InlineKeyboardButton("🥈 Tier 2: Business Pro (2,500 ብር / ወር)", callback_data="tier_pay_2")],
         [InlineKeyboardButton("🥇 Tier 3: Enterprise VIP (5,000 ብር / ወር)", callback_data="tier_pay_3")],
-        [InlineKeyboardButton("💎 Tier 4: AI Voice & Global Concierge (7,000 ብር / ወር)", callback_data="tier_pay_4")],
+        [InlineKeyboardButton("💎 Tier 4: Foreign Client English Voice (7,000 ብር / ወር)", callback_data="tier_pay_4")],
     ]
 
     if update.callback_query:
@@ -3535,7 +3525,7 @@ async def receive_ui_theme(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("🥉 Tier 1: Starter (1,000 ብር / ወር)", callback_data="tier_1")],
         [InlineKeyboardButton("🥈 Tier 2: Business Pro (2,500 ብር / ወር)", callback_data="tier_2")],
         [InlineKeyboardButton("🥇 Tier 3: Enterprise VIP (5,000 ብር / ወር)", callback_data="tier_3")],
-        [InlineKeyboardButton("💎 Tier 4: AI Voice & Global Concierge (7,000 ብር / ወር)", callback_data="tier_4")],
+        [InlineKeyboardButton("💎 Tier 4: Foreign Client English Voice (7,000 ብር / ወር)", callback_data="tier_4")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
@@ -3544,7 +3534,7 @@ async def receive_ui_theme(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• **Tier 1:** የላቀ AI + የጽሁፍ ካታሎግ + የፎቶ ድጋፍ\n"
         "• **Tier 2:** የላቀ AI + የፎቶ ካታሎግ + የላቀ የደንበኛ ክትትል\n"
         "• **Tier 3:** ያልተወሰነ AI + ሙሉ የፎቶ እና ቪዲዮ ስትሪሚንግ ድጋፍ\n"
-        "• **Tier 4:** ሁሉም የ VIP አገልግሎቶች + ከውጭ አገር ደንበኞች ጋር መግባቢያ + በቀጥታ የሚሰራ የ AI ድምጽ ስልክ ረዳት",
+        "• **Tier 4:** የውጭ አገር ደንበኞችዎን ያግኙ (Contact Foreign Clients) — በጠራ እንግሊዝኛ (Fluent English) የሚሰራ የ AI ድምጽ ስልክ ረዳት",
         reply_markup=reply_markup,
         parse_mode="Markdown",
     )
