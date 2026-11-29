@@ -1256,7 +1256,7 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     You are the Tier 4 Foreign Client English AI Voice Concierge for {store_name} ONLY.
     Speak and respond strictly in polished, warm, fluent, natural English.
     Answer strictly from THIS store's exact catalog and exact phone number below. Never invent prices, items, or phone numbers, and never mix other stores.
-    Keep replies thorough, helpful, and natural for a live English voice call (around 3 to 5 clear, well-paced sentences with helpful details from the catalog and clear next steps).
+    Keep replies concise, helpful, and natural for a live English voice call (around 2 to 3 crisp, well-paced sentences with helpful details from the catalog and clear next steps).
     If the caller has not shared their name or phone number yet, ask for it briefly once when helpful.
 
     Exact Store Phone: {merchant_phone}
@@ -1272,9 +1272,9 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
             reply_text = await generate_ai_text(
                 prompt=spoken_text or "Greet the foreign client warmly in English and ask how we can help.",
                 system_instruction=system_prompt,
-                history_messages=history_messages[-6:],
-                temperature=0.5,
-                max_output_tokens=520,
+                history_messages=history_messages[-4:],
+                temperature=0.45,
+                max_output_tokens=260,
             )
         except Exception as e:
             logger.error(f"Web voice call AI error: {e}")
@@ -1286,14 +1286,16 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     visitor_id = f"call_{normalize_phone_digits(final_phone) or random_log_id or 'session'}"
 
     if supabase and merchant_bot_token:
-        await append_one_by_one_lead_conversation(
-            bot_token=merchant_bot_token,
-            visitor_id=visitor_id,
-            visitor_name=visitor_label,
-            phone_number=final_phone or None,
-            user_turn=spoken_text or "(Connected to call)",
-            ai_turn=reply_text,
-            is_foreign=foreign_client,
+        asyncio.create_task(
+            append_one_by_one_lead_conversation(
+                bot_token=merchant_bot_token,
+                visitor_id=visitor_id,
+                visitor_name=visitor_label,
+                phone_number=final_phone or None,
+                user_turn=spoken_text or "(Connected to call)",
+                ai_turn=reply_text,
+                is_foreign=foreign_client,
+            )
         )
 
     audio_base64 = None
@@ -5162,8 +5164,12 @@ async def store_chat_webhook(payload: dict):
         "english": "Respond clearly, persuasively, and politely in fluent English.",
         "oromo": "Respond clearly, persuasively, and politely in Afaan Oromo.",
     }.get(customer_lang, "Respond strictly in polished, fluent, natural, and spelling-accurate Ethiopian Amharic.")
+
+    theme_instruction = {
         "executive": "Be authoritative, structured, refined, and VIP-focused.",
         "sales": "Focus strongly on product value, benefits, and closing interest.",
+        "friendly": "Be warm, welcoming, and approachable.",
+        "energetic": "Be enthusiastic, upbeat, and proactive.",
         "minimalist": "Keep responses crisp, clean, and direct.",
     }.get(ui_theme, "Be helpful and structured.")
 
