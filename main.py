@@ -65,8 +65,8 @@ ADDIS_API_KEY = (
 ADDIS_BASE_URL = os.getenv("ADDIS_BASE_URL", "https://api.addisassistant.com").strip().rstrip("/")
 ADDIS_AMHARIC_VOICE_ID = os.getenv("ADDIS_AMHARIC_VOICE_ID", "am-hamen").strip()
 ADDIS_STT_BACKEND = os.getenv("ADDIS_STT_BACKEND", "turbo").strip().lower()
-TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
-NETLIFY_DASHBOARD_URL = os.getenv("NETLIFY_DASHBOARD_URL", "https://admin-nexa-telegram-bot-dashboard.netlify.app").strip()
+NETLIFY_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+NETLIFY_DASHBOARD_URL = os.getenv("NETLIFY_DASHBOARD_URL", "https://admin-nexa-bot.netlify.app").strip()
 NETLIFY_PROJECT_ID = os.getenv("NETLIFY_PROJECT_ID", "1661bfe9-a578-413d-b746-6376b245cfa0").strip()
 NEXA_CALL_BASE_URL = os.getenv("NEXA_CALL_BASE_URL", "https://nexa-ai-voicecall.netlify.app").strip().rstrip("/")
 
@@ -83,6 +83,7 @@ app = FastAPI(title="Nexa AI Elite Commerce Backend")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "https://admin-nexa-bot.netlify.app",
         "https://admin-nexa-telegram-bot-dashboard.netlify.app",
         "https://nexa-ai-voicecall.netlify.app",
         "https://nexa-ai-call.netlify.app",
@@ -990,56 +991,56 @@ async def verify_active_access(user_id: int | str) -> bool:
     return datetime.now(timezone.utc) < exp
 
 
-async def deduct_credit(user_id: int | str, amount: int = 1):
-    """Decrements remaining credits for non-unlimited trial/starter accounts when tracked in Supabase."""
-    if not supabase or amount <= 0:
-        return
-    uid_str = str(user_id)
+async def self_verify_and_polish_reply(
+    draft_reply: str,
+    user_question: str,
+    store_name: str,
+    inventory_data: str,
+    customer_lang: str = "amharic",
+) -> str:
+    """AI self-understanding & grammar verifier: ensures replies flow logically, match catalog facts, and have zero grammar/spelling mistakes."""
+    cleaned = str(draft_reply or "").strip()
+    if not cleaned or not _has_any_llm_key():
+        return cleaned
+
+    lang_target = {
+        "amharic": "Ethiopian Amharic (natural, fluent, grammatically flawless, zero spelling or awkward machine-translation mistakes)",
+        "english": "clear, natural, grammatically flawless English",
+        "oromo": "clear, natural, grammatically flawless Afaan Oromo",
+    }.get((customer_lang or "amharic").lower(), "Ethiopian Amharic (grammatically flawless, natural, zero spelling errors)")
+
+    verification_prompt = f"""
+    You are Nexa AI's internal Self-Understanding & Quality Verifier.
+    Review the draft response below for store '{store_name}' answering the customer's message.
+
+    Customer Message:
+    {user_question}
+
+    Store Catalog Ground Truth:
+    {inventory_data[:1800]}
+
+    Draft Response:
+    {cleaned}
+
+    Check and fix all of the following without changing facts or inventing prices/items not in the catalog:
+    1. Does the response directly and logically answer the customer's message?
+    2. Are grammar, punctuation, and spelling 100% accurate in {lang_target}?
+    3. Does the flow sound smooth, natural, and mistake-free?
+
+    Return ONLY the final polished response text (no labels, no markdown meta-notes, no explanations).
+    """
+
     try:
-        sub = await get_or_create_user_subscription(uid_str)
-        current_credits = int(sub.get("credits_remaining") or 0)
-        if current_credits >= 999999:
-            return
-        next_credits = max(0, current_credits - amount)
-        await asyncio.to_thread(
-            lambda: supabase.table("subscriptions").update({"credits_remaining": next_credits}).eq("user_id", uid_str).execute()
+        verified = await generate_ai_text(
+            prompt=verification_prompt,
+            temperature=0.2,
+            max_output_tokens=700,
         )
+        final_text = str(verified or "").strip()
+        return final_text if final_text else cleaned
     except Exception as e:
-        logger.debug(f"Credit deduction skipped for {uid_str}: {e}")
-
-
-def format_ethiopia_timestamp(dt_val) -> str:
-    """Formats UTC timestamps into clear East Africa Time (EAT, UTC+3) day, date, and 12-hour time."""
-    if not dt_val:
-        return "ቀን እና ሰዓት አልተመዘገበም"
-    try:
-        utc_dt = parse_dt(dt_val)
-        eat_dt = utc_dt.astimezone(timezone(timedelta(hours=3)))
-        day_names_am = {
-            0: "ሰኞ",
-            1: "ማክሰኞ",
-            2: "ረቡዕ",
-            3: "ሐሙስ",
-            4: "ዓርብ",
-            5: "ቅዳሜ",
-            6: "እሑድ",
-        }
-        day_label = day_names_am.get(eat_dt.weekday(), "")
-        return f"{day_label}፣ {eat_dt.strftime('%b %d, %Y — %I:%M %p')} (EAT)"
-    except Exception:
-        return str(dt_val)[:19].replace("T", " ")
-
-
-def format_simplified_one_by_one_panel(leads_data: list[dict], store_name: str, total_visitors: int) -> str:
-    """Renders a clean, executive leads panel with exact day, date, time, contact info, and sequential exchanges."""
-    header = (
-        f"📋 **የደንበኞች የመረጃ እና የውይይት ዝርዝር — {store_name}**\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"• ጠቅላላ ጎብኚዎች፦ {total_visitors} | የተመዘገቡ ደንበኞች፦ {len(leads_data)}\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━\n"
-    )
-    if not leads_data:
-        return header + "\n📭 እስካሁን የተመዘገበ የደንበኛ ውይይት የለም።"
+        logger.debug(f"Self-verification fallback to draft reply: {e}")
+        return cleaned
 
     blocks = [header]
     for idx, lead in enumerate(leads_data[:20], start=1):
@@ -3957,57 +3958,139 @@ class BroadcastModel(BaseModel):
     pwd: str = ""
 
 
-class DirectChatModel(BaseModel):
-    chat_id: str | int
-    message: str
+class StatusUpdateModel(BaseModel):
+    user_id: str | int | None = None
+    bot_token: str | None = None
+    status: str | None = None
+    is_pro: bool | None = None
+    plan_tier: int | None = None
+    months: int = 1
+    voice_ai_active: bool | None = None
     pwd: str = ""
-
-
-class SupportReplyModel(BaseModel):
-    ticket_id: str | int
-    user_id: str | int
-    reply: str
-    pwd: str = ""
-
-
-class AffiliatePayoutModel(BaseModel):
-    partner_id: str
-    amount_paid: float
-    reference_note: str = ""
-    pwd: str = ""
-
-
-class StoreActionModel(BaseModel):
-    bot_token: str
-    action: str  # "pause_voice", "resume_voice", "delete_store"
-    pwd: str = ""
-
-
-@app.post("/admin/store-action")
-async def admin_store_action(data: StoreActionModel, x_admin_password: str | None = Header(None)):
-    """Allows the Netlify Admin HTML Dashboard to control any connected store live."""
+@app.post("/admin/update-status")
+@app.post("/admin/status")
+async def admin_update_status(data: StatusUpdateModel, x_admin_password: str | None = Header(None)):
+    """Powerful status endpoint for Netlify Admin Dashboard to change user/store/subscription/voice status seamlessly."""
     if not verify_admin_pwd(data.pwd, x_admin_password):
         return {"status": "error", "message": "Unauthorized password"}
     if not supabase:
         return {"status": "error", "message": "Supabase not connected"}
 
+    target_uid = str(data.user_id).strip() if data.user_id is not None else ""
+    target_bot = str(data.bot_token or "").strip()
+
+    if not target_uid and target_bot:
+        try:
+            st_lookup = await asyncio.to_thread(
+                lambda: supabase.table("stores").select("owner_telegram_id").eq("bot_token", target_bot).limit(1).execute()
+            )
+            if st_lookup.data:
+                target_uid = str(st_lookup.data[0].get("owner_telegram_id") or "")
+        except Exception as e:
+            logger.error(f"Status owner lookup error: {e}")
+
+    if not target_uid and not target_bot:
+        return {"status": "error", "message": "user_id or bot_token is required"}
+
+    status_norm = (data.status or "").strip().lower()
+    now = datetime.now(timezone.utc)
+    tier_val = int(data.plan_tier) if data.plan_tier is not None else None
+    months_val = max(1, int(data.months or 1))
+    is_pro_val = data.is_pro
+
+    if status_norm in ("pro", "vip", "active", "approved", "paid"):
+        if is_pro_val is None:
+            is_pro_val = True
+        if tier_val is None:
+            tier_val = 2
+    elif status_norm in ("trial", "free_trial"):
+        is_pro_val = False
+        if tier_val is None:
+            tier_val = 1
+    elif status_norm in ("expired", "suspended", "paused", "inactive", "blocked", "stop"):
+        is_pro_val = False
+
     try:
-        if data.action == "pause_voice":
-            await asyncio.to_thread(lambda: supabase.table("stores").update({"voice_ai_active": False}).eq("bot_token", data.bot_token).execute())
-        elif data.action == "resume_voice":
-            await asyncio.to_thread(lambda: supabase.table("stores").update({"voice_ai_active": True}).eq("bot_token", data.bot_token).execute())
-        elif data.action == "delete_store":
-            await asyncio.to_thread(lambda: supabase.table("stores").delete().eq("bot_token", data.bot_token).execute())
-            if http_client:
-                await http_client.post(f"https://api.telegram.org/bot{data.bot_token}/deleteWebhook")
-        return {"status": "success", "action": data.action}
+        if target_uid:
+            existing_sub = await get_or_create_user_subscription(target_uid)
+            effective_tier = tier_val if tier_val is not None else int(existing_sub.get("plan_tier") or 1)
+            credits_val = TIER_CONFIG.get(effective_tier, TIER_CONFIG[1])["credits"]
+
+            if status_norm in ("expired", "suspended", "inactive", "blocked"):
+                expires_dt = now - timedelta(days=1)
+                credits_val = 0
+            elif is_pro_val:
+                expires_dt = now + timedelta(days=30 * months_val)
+            else:
+                expires_dt = now + timedelta(days=3 * months_val)
+
+            await asyncio.to_thread(
+                lambda: supabase.table("subscriptions").upsert({
+                    "user_id": target_uid,
+                    "is_pro": bool(is_pro_val),
+                    "plan_tier": effective_tier,
+                    "credits_remaining": credits_val,
+                    "trial_expires": expires_dt.isoformat(),
+                }, on_conflict="user_id").execute()
+            )
+
+            store_updates: dict = {}
+            if tier_val is not None:
+                store_updates["plan_tier"] = effective_tier
+            if data.voice_ai_active is not None:
+                store_updates["voice_ai_active"] = bool(data.voice_ai_active)
+            elif status_norm in ("paused", "stop", "suspended", "inactive", "expired"):
+                store_updates["voice_ai_active"] = False
+            elif status_norm in ("active", "resume", "start", "pro", "vip", "trial"):
+                store_updates["voice_ai_active"] = True
+
+            if store_updates:
+                if target_bot:
+                    await asyncio.to_thread(
+                        lambda: supabase.table("stores").update(store_updates).eq("bot_token", target_bot).execute()
+                    )
+                else:
+                    await asyncio.to_thread(
+                        lambda: supabase.table("stores").update(store_updates).eq("owner_telegram_id", target_uid).execute()
+                    )
+
+            if http_client and TELEGRAM_BOT_TOKEN:
+                try:
+                    await http_client.post(
+                        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                        json={
+                            "chat_id": int(target_uid),
+                            "text": (
+                                f"🔄 **የመለያዎ ወይም የቦትዎ ሁኔታ በአስተዳዳሪው ተቀይሯል!**\n"
+                                f"• አዲስ ሁኔታ (Status): **{status_norm or ('PRO VIP' if is_pro_val else 'Updated')}**\n"
+                                f"• ደረጃ (Tier): **Tier {effective_tier}**"
+                            ),
+                            "parse_mode": "Markdown",
+                        },
+                    )
+                except Exception as tg_err:
+                    logger.debug(f"Status change DM skipped: {tg_err}")
+
+        elif target_bot and data.voice_ai_active is not None:
+            await asyncio.to_thread(
+                lambda: supabase.table("stores").update({"voice_ai_active": bool(data.voice_ai_active)}).eq("bot_token", target_bot).execute()
+            )
+
+        return {
+            "status": "success",
+            "user_id": target_uid,
+            "bot_token": target_bot,
+            "updated_status": status_norm or ("pro" if is_pro_val else "updated"),
+            "plan_tier": tier_val,
+        }
     except Exception as e:
-        logger.error(f"Store action error: {e}")
+        logger.error(f"Admin update status error: {e}")
         return {"status": "error", "message": str(e)}
 
 
 @app.post("/admin/broadcast")
 async def admin_broadcast(data: BroadcastModel, x_admin_password: str | None = Header(None)):
+    """Broadcasts announcements to all store owners and known visitors/subscribers seamlessly from the web admin."""
     if not verify_admin_pwd(data.pwd, x_admin_password):
         return {"status": "error", "message": "Unauthorized password"}
     if not supabase:
@@ -4016,10 +4099,30 @@ async def admin_broadcast(data: BroadcastModel, x_admin_password: str | None = H
         return {"status": "error", "message": "Telegram bot token or HTTP client unavailable"}
 
     try:
-        stores_res = await asyncio.to_thread(
-            lambda: supabase.table("stores").select("owner_telegram_id").execute()
+        target_mode = (data.target or "all").strip().lower()
+        recipient_ids: set[str] = set()
+
+        stores_res, subs_res, vis_res = await asyncio.gather(
+            asyncio.to_thread(lambda: supabase.table("stores").select("owner_telegram_id").execute()),
+            asyncio.to_thread(lambda: supabase.table("subscriptions").select("user_id, is_pro").execute()),
+            asyncio.to_thread(lambda: supabase.table("visitors").select("user_id").execute()),
         )
-        owner_ids = list({str(s["owner_telegram_id"]) for s in (stores_res.data or []) if s.get("owner_telegram_id")})
+
+        if target_mode in ("all", "owners", "stores"):
+            for s in (stores_res.data or []):
+                if s.get("owner_telegram_id"):
+                    recipient_ids.add(str(s["owner_telegram_id"]).strip())
+
+        if target_mode in ("all", "pro", "vip"):
+            for sub in (subs_res.data or []):
+                if target_mode == "all" or bool(sub.get("is_pro")):
+                    if sub.get("user_id"):
+                        recipient_ids.add(str(sub["user_id"]).strip())
+
+        if target_mode in ("all", "visitors", "users"):
+            for v in (vis_res.data or []):
+                if v.get("user_id"):
+                    recipient_ids.add(str(v["user_id"]).strip())
 
         sent_count = 0
         broadcast_text = (
@@ -4029,12 +4132,12 @@ async def admin_broadcast(data: BroadcastModel, x_admin_password: str | None = H
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
             f"💎 Nexa AI Elite Team"
         )
-        for oid in owner_ids:
+        for uid in recipient_ids:
             try:
                 resp = await http_client.post(
                     f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
                     json={
-                        "chat_id": int(oid),
+                        "chat_id": int(uid),
                         "text": broadcast_text,
                         "parse_mode": "Markdown",
                     },
@@ -4042,9 +4145,9 @@ async def admin_broadcast(data: BroadcastModel, x_admin_password: str | None = H
                 if resp.status_code == 200:
                     sent_count += 1
             except Exception as send_err:
-                logger.error(f"Broadcast failed for owner {oid}: {send_err}")
+                logger.error(f"Broadcast failed for user {uid}: {send_err}")
 
-        return {"status": "success", "sent": sent_count, "total_targets": len(owner_ids)}
+        return {"status": "success", "sent": sent_count, "total_targets": len(recipient_ids)}
     except Exception as e:
         logger.error(f"Admin broadcast error: {e}")
         return {"status": "error", "message": str(e)}
@@ -5207,12 +5310,19 @@ async def store_chat_webhook(payload: dict):
     ai_reply_text = "ሰላም! ጥያቄዎን ተቀብለናል። በምን ልረዳዎ እችላለሁ?"
     if _has_any_llm_key():
         try:
-            ai_reply_text = await generate_ai_text(
+            raw_reply = await generate_ai_text(
                 prompt=user_text,
                 system_instruction=system_prompt,
                 history_messages=history_messages,
-                temperature=0.6,
+                temperature=0.55,
                 max_output_tokens=700,
+            )
+            ai_reply_text = await self_verify_and_polish_reply(
+                draft_reply=raw_reply,
+                user_question=user_text,
+                store_name=store_name,
+                inventory_data=inventory_data,
+                customer_lang=customer_lang,
             )
         except Exception as e:
             logger.error(f"Store chat AI error: {e}")
