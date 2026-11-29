@@ -4399,7 +4399,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    data = query.data or ""
 
     type_map = {
         "adv_type_retail": "🛍️ ችርቻሮ / ሱቅ / ኢ-ኮሜርስ",
@@ -4410,65 +4415,73 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "adv_type_investor": "💡 ሐሳብ እና ካፒታል አጠቃቀም",
     }
 
-    if query.data == "business_advice_menu":
+    if data == "business_advice_menu":
         await business_advice_command(update, context)
-    elif query.data == "reset_advice_chat":
+    elif data == "reset_advice_chat":
         context.user_data.pop("advice_history", None)
         context.user_data["advice_step"] = "mentoring_active"
         await business_advice_command(update, context)
-    elif query.data in type_map:
-        chosen_label = type_map.get(query.data, "ሁሉም የንግድ ዘርፎች")
+    elif data in type_map:
+        chosen_label = type_map.get(data, "ሁሉም የንግድ ዘርፎች")
         await ask_business_situation(update, context, chosen_label)
-    elif query.data in ["buy_pro", "upgrade", "pay"]:
+    elif data in ["buy_pro", "upgrade", "pay"]:
         await upgrade_command(update, context)
-    elif query.data in ["upgrade_tier_1", "tier_pay_1", "tier_1"]:
+    elif data in ["upgrade_tier_1", "tier_pay_1", "tier_1"]:
         await start_tier_upgrade_flow(update, context, 1)
-    elif query.data in ["upgrade_tier_2", "tier_pay_2", "tier_2"]:
+    elif data in ["upgrade_tier_2", "tier_pay_2", "tier_2"]:
         await start_tier_upgrade_flow(update, context, 2)
-    elif query.data in ["upgrade_tier_3", "tier_pay_3", "tier_3"]:
+    elif data in ["upgrade_tier_3", "tier_pay_3", "tier_3"]:
         await start_tier_upgrade_flow(update, context, 3)
-    elif query.data in ["upgrade_tier_4", "tier_pay_4", "tier_4"]:
+    elif data in ["upgrade_tier_4", "tier_pay_4", "tier_4"]:
         await start_tier_upgrade_flow(update, context, 4)
-    elif query.data == "partner_menu":
+    elif data == "partner_menu":
         await partner_command(update, context)
-    elif query.data == "support_menu":
+    elif data == "support_menu":
         await support_command(update, context)
-    elif query.data == "change_partner_phone":
+    elif data == "change_partner_phone":
         context.user_data["partner_setup_step"] = "awaiting_telebirr"
         await query.message.reply_text("📞 አዲስ የቴሌብር ስልክ ቁጥርዎን (Telebirr Phone Number) ይጻፉ:")
-    elif query.data.startswith("change_phone_bot_"):
-        bot_token = query.data.replace("change_phone_bot_", "")
+    elif data.startswith("change_phone_bot_"):
+        bot_token = data.replace("change_phone_bot_", "", 1)
         context.user_data["target_bot_token_for_phone"] = bot_token
         await query.message.reply_text("📞 እባክዎ ለአዲሱ መደብር አዲስ የንግድ ስልክ ቁጥር (`09...` ወይም `07...`) ያስገቡ:", parse_mode="Markdown")
-    elif query.data == "start_menu":
+    elif data == "start_menu":
         await start_command(update, context)
-    elif query.data == "view_summary":
+    elif data == "view_summary":
         await summary_command(update, context)
-    elif query.data == "view_weekly":
+    elif data == "view_weekly":
         await weekly_summary_command(update, context)
-    elif query.data == "view_my_bots":
+    elif data == "view_my_bots":
         await my_bots_command(update, context)
-    elif query.data == "view_leads":
+    elif data == "view_leads":
         await leads_command(update, context)
-    elif query.data == "start_register":
+    elif data == "start_register":
         await register_start(update, context)
-    elif query.data == "upload_receipt":
+    elif data == "upload_receipt":
         await query.message.reply_text("📸 እባክዎ የክፍያ ደረሰኝ ፎቶ (Screenshot) ይላኩ።")
-    elif query.data.startswith("copy_acc_"):
-        acc_num = query.data.replace("copy_acc_", "")
-        await query.answer(text=f"የሂሳብ ቁጥር ተገልብጧል: {acc_num}", show_alert=True)
-    elif query.data.startswith("copy_url_alert_"):
-        msg_text = query.message.text if query.message else ""
+    elif data.startswith("copy_acc_"):
+        acc_num = data.replace("copy_acc_", "", 1)
+        try:
+            await query.answer(text=f"የሂሳብ ቁጥር ተገልብጧል: {acc_num}", show_alert=True)
+        except Exception:
+            await query.message.reply_text(f"📋 የሂሳብ ቁጥር: `{acc_num}`", parse_mode="Markdown")
+    elif data.startswith("copy_url_alert_"):
+        msg_text = (query.message.text or "") if query.message else ""
         url_match = re.search(r"https?://\S+", msg_text)
-        target_url = url_match.group(0).strip("`*") if url_match else "ሊንኩን በመልዕክቱ ውስጥ በመጫን ይቅዱ"
-        await query.answer(text=f"📋 ሊንክ: {target_url}", show_alert=True)
-    elif query.data.startswith("select_lead_bot_"):
-        bot_token = query.data.replace("select_lead_bot_", "")
+        target_url = url_match.group(0).strip("`*") if url_match else ""
+        alert_msg = f"📋 ሊንክ: {target_url}" if target_url else "📋 ሊንኩን በመልዕክቱ ውስጥ በመጫን ይቅዱ።"
+        try:
+            await query.answer(text=alert_msg[:200], show_alert=True)
+        except Exception:
+            if query.message:
+                await query.message.reply_text(alert_msg)
+    elif data.startswith("select_lead_bot_"):
+        bot_token = data.replace("select_lead_bot_", "", 1)
         store_name = "Selected Store"
         if supabase:
             try:
                 res = await asyncio.to_thread(
-                    lambda: supabase.table("stores").select("store_name").eq("bot_token", bot_token).execute()
+                    lambda bt=bot_token: supabase.table("stores").select("store_name").eq("bot_token", bt).execute()
                 )
                 if res.data:
                     store_name = res.data[0].get("store_name", "Selected Store")
