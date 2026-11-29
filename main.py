@@ -214,6 +214,49 @@ def build_copy_url_keyboard(url: str) -> InlineKeyboardMarkup:
     )
 
 
+def format_ethiopia_timestamp(dt_val) -> str:
+    """Formats a timestamp cleanly in East Africa Time (EAT, UTC+3) with Ethiopian reference."""
+    parsed = parse_dt(dt_val)
+    eat_dt = parsed.astimezone(timezone(timedelta(hours=3)))
+    return eat_dt.strftime("%Y-%m-%d %I:%M %p EAT")
+
+
+def format_simplified_one_by_one_panel(leads_data: list[dict], store_name: str, total_visitors: int) -> str:
+    """Formats lead records with clean one-by-one turn lines, phone numbers, and timestamps."""
+    header = (
+        f"📋 **{store_name} — የደንበኞች መረጃ እና ውይይት (Leads)**\n"
+        f"👥 ጠቅላላ ጎብኚዎች: **{total_visitors}** | 📝 የተመዘገቡ ደንበኞች: **{len(leads_data)}**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━"
+    )
+    if not leads_data:
+        return f"{header}\n\nℹ️ እስካሁን የተመዘገበ የደንበኛ ውይይት ወይም ስልክ ቁጥር የለም።"
+
+    blocks = [header]
+    for idx, lead in enumerate(leads_data[:20], start=1):
+        raw_name = str(lead.get("visitor_name") or "").strip()
+        name = (
+            raw_name
+            if raw_name and raw_name.lower() not in ["anonymous", "none", "null", "unknown"]
+            else f"ደንበኛ #{lead.get('visitor_telegram_id', idx)}"
+        )
+        phone = lead.get("phone_number") or "ስልክ ቁጥር አልተሰጠም"
+        when_label = format_ethiopia_timestamp(lead.get("updated_at") or lead.get("created_at"))
+        raw_conv = str(lead.get("interest_summary") or "አጠቃላይ የምርት ፍለጋ").strip()
+
+        raw_lines = [ln.lstrip("• ").strip() for ln in raw_conv.splitlines() if ln.strip()]
+        one_by_one_lines = [f"  {turn_idx}. {turn_txt}" for turn_idx, turn_txt in enumerate(raw_lines, start=1)]
+
+        conv_block = "\n".join(one_by_one_lines)
+        blocks.append(
+            f"**{idx}. {name}**\n"
+            f"📞 ስልክ፦ `{phone}`\n"
+            f"🗓️ ቀን እና ሰዓት፦ {when_label}\n"
+            f"💬 የውይይት ሂደት፦\n{conv_block}\n"
+            f"──────────────────────"
+        )
+    return "\n".join(blocks)
+
+
 async def append_one_by_one_lead_conversation(
     bot_token: str,
     visitor_id: str,
@@ -285,6 +328,7 @@ async def append_one_by_one_lead_conversation(
     except Exception as e:
         logger.error(f"One-by-one lead conversation append error: {e}")
 
+
 # Initialize Supabase Client
 supabase: Client | None = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 if not supabase:
@@ -313,8 +357,18 @@ if not telegram_app:
     logger.warning("⚠️ TELEGRAM_BOT_TOKEN is missing! Master Telegram bot is disabled.")
 http_client: httpx.AsyncClient | None = None
 
-# Onboarding Conversation States
-STORE_NAME, INDUSTRY, UI_THEME, PLAN_TIER, INVENTORY, BOT_TOKEN, STORE_PHONE, CHANGE_PHONE = range(8)
+# Onboarding Conversation States (includes EDIT_INVENTORY for /update flow)
+(
+    STORE_NAME,
+    INDUSTRY,
+    UI_THEME,
+    PLAN_TIER,
+    INVENTORY,
+    BOT_TOKEN,
+    STORE_PHONE,
+    CHANGE_PHONE,
+    EDIT_INVENTORY,
+) = range(9)
 
 
 def _groq_headers() -> dict:
@@ -601,7 +655,26 @@ async def api_speech_to_text(
     transcript = ""
     provider = "none"
 
-    if ADDIS_API_KEY and lang_norm in ("amharic", "am", "oromo", "om", "tigrinya", "ti", "english", "en", "french", "fr", "swahili", "sw", "hausa", "ha", "sidama", "sid", "wolaytta", "wal"):
+    if ADDIS_API_KEY and lang_norm in (
+        "amharic",
+        "am",
+        "oromo",
+        "om",
+        "tigrinya",
+        "ti",
+        "english",
+        "en",
+        "french",
+        "fr",
+        "swahili",
+        "sw",
+        "hausa",
+        "ha",
+        "sidama",
+        "sid",
+        "wolaytta",
+        "wal",
+    ):
         transcript = await transcribe_audio_addis_stt(
             audio_bytes=audio_bytes,
             filename=filename,
@@ -979,7 +1052,9 @@ async def get_or_create_user_subscription(user_id: int | str) -> dict:
                 "user_id": uid_str,
                 "is_pro": bool(row.get("is_pro", False)),
                 "plan_tier": int(row.get("plan_tier") or 1),
-                "credits_remaining": int(row.get("credits_remaining") if row.get("credits_remaining") is not None else TIER_CONFIG[1]["credits"]),
+                "credits_remaining": int(
+                    row.get("credits_remaining") if row.get("credits_remaining") is not None else TIER_CONFIG[1]["credits"]
+                ),
                 "trial_expires": row.get("trial_expires") or default_sub["trial_expires"],
             }
         await asyncio.to_thread(
@@ -998,6 +1073,30 @@ async def verify_active_access(user_id: int | str) -> bool:
         return True
     exp = parse_dt(sub.get("trial_expires"))
     return datetime.now(timezone.utc) < exp
+
+
+async def deduct_credit(user_id: int | str) -> bool:
+    """Decrements a user's remaining AI credits when not unlimited."""
+    uid_str = str(user_id)
+    sub = await get_or_create_user_subscription(uid_str)
+    if sub.get("is_pro") and int(sub.get("plan_tier") or 1) >= 3:
+        return True
+    current_credits = int(sub.get("credits_remaining") or 0)
+    if current_credits >= 999999:
+        return True
+    if current_credits <= 0:
+        return False
+    if supabase:
+        try:
+            await asyncio.to_thread(
+                lambda: supabase.table("subscriptions")
+                .update({"credits_remaining": current_credits - 1})
+                .eq("user_id", uid_str)
+                .execute()
+            )
+        except Exception as e:
+            logger.error(f"Credit deduction error for {uid_str}: {e}")
+    return True
 
 
 async def self_verify_and_polish_reply(
@@ -1051,29 +1150,6 @@ async def self_verify_and_polish_reply(
         logger.debug(f"Self-verification fallback to draft reply: {e}")
         return cleaned
 
-    blocks = [header]
-    for idx, lead in enumerate(leads_data[:20], start=1):
-        raw_name = str(lead.get("visitor_name") or "").strip()
-        name = raw_name if raw_name and raw_name.lower() not in ["anonymous", "none", "null", "unknown"] else f"ደንበኛ #{lead.get('visitor_telegram_id', idx)}"
-        phone = lead.get("phone_number") or "ስልክ ቁጥር አልተሰጠም"
-        when_label = format_ethiopia_timestamp(lead.get("updated_at") or lead.get("created_at"))
-        raw_conv = str(lead.get("interest_summary") or "አጠቃላይ የምርት ፍለጋ").strip()
-
-        raw_lines = [ln.lstrip("• ").strip() for ln in raw_conv.splitlines() if ln.strip()]
-        one_by_one_lines = []
-        for turn_idx, turn_txt in enumerate(raw_lines, start=1):
-            one_by_one_lines.append(f"  {turn_idx}. {turn_txt}")
-
-        conv_block = "\n".join(one_by_one_lines)
-        blocks.append(
-            f"**{idx}. {name}**\n"
-            f"📞 ስልክ፦ `{phone}`\n"
-            f"🗓️ ቀን እና ሰዓት፦ {when_label}\n"
-            f"💬 የውይይት ሂደት፦\n{conv_block}\n"
-            f"──────────────────────"
-        )
-    return "\n".join(blocks)
-
 
 def build_merchant_exclusive_call_url(phone: str = "", bot_token: str = "", store_id: str = "") -> str:
     """Builds a dedicated call link scoped strictly to one merchant's phone/bot/store without exposing tokens in URLs."""
@@ -1120,6 +1196,30 @@ def verify_call_session_token(token: str | None) -> dict | None:
         return claims
     except Exception:
         return None
+
+
+async def lookup_registered_phone_stores(raw_phone: str) -> list[dict]:
+    """Finds Nexa stores matching a registered business or owner phone number."""
+    if not supabase:
+        return []
+    target_norm = normalize_phone_digits(raw_phone)
+    if not target_norm:
+        return []
+
+    try:
+        res = await asyncio.to_thread(
+            lambda: supabase.table("stores").select("*").execute()
+        )
+        matched = []
+        for s in (res.data or []):
+            b_norm = normalize_phone_digits(str(s.get("business_phone") or ""))
+            o_norm = normalize_phone_digits(str(s.get("owner_phone") or ""))
+            if target_norm and (target_norm == b_norm or target_norm == o_norm):
+                matched.append(s)
+        return matched
+    except Exception as e:
+        logger.error(f"Registered phone lookup error: {e}")
+        return []
 
 
 async def resolve_single_merchant(
@@ -1258,7 +1358,6 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     inventory_data = str(store.get("inventory_data") or "")
     merchant_phone = str(store.get("business_phone") or store.get("owner_phone") or phone)
 
-    # Tier 4 live call concierge operates strictly in fluent English for foreign & global clients
     lang = "english"
     foreign_client = True
 
@@ -1332,30 +1431,6 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     }
 
 
-async def lookup_registered_phone_stores(raw_phone: str) -> list[dict]:
-    """Finds Nexa stores matching a registered business or owner phone number."""
-    if not supabase:
-        return []
-    target_norm = normalize_phone_digits(raw_phone)
-    if not target_norm:
-        return []
-
-    try:
-        res = await asyncio.to_thread(
-            lambda: supabase.table("stores").select("*").execute()
-        )
-        matched = []
-        for s in (res.data or []):
-            b_norm = normalize_phone_digits(str(s.get("business_phone") or ""))
-            o_norm = normalize_phone_digits(str(s.get("owner_phone") or ""))
-            if target_norm and (target_norm == b_norm or target_norm == o_norm):
-                matched.append(s)
-        return matched
-    except Exception as e:
-        logger.error(f"Registered phone lookup error: {e}")
-        return []
-
-
 async def answer_registered_phone_with_ai(
     raw_phone: str,
     user_question: str,
@@ -1363,7 +1438,7 @@ async def answer_registered_phone_with_ai(
     customer_lang: str = "amharic",
     history_messages: list[dict] | None = None,
 ) -> str:
-    """Generates an AI-powered answer via Groq for a phone number registered in Nexa."""
+    """Generates an AI-powered answer for a phone number registered in Nexa."""
     norm_phone = normalize_phone_digits(raw_phone)
     stores = [store_record] if store_record else await lookup_registered_phone_stores(norm_phone)
 
@@ -1487,7 +1562,7 @@ async def transcribe_call_audio_groq(
 
 
 async def generate_live_call_reply(session: CallSession, spoken_text: str) -> str:
-    """Generates a concise, phone-friendly AI reply using the store's catalog and Groq."""
+    """Generates a concise, phone-friendly AI reply using the store's catalog."""
     store = session.store or {}
     store_name = store.get("store_name", "Nexa Store")
     inventory = store.get("inventory_data", "")
@@ -1939,7 +2014,8 @@ async def admin_dashboard(pwd: str = ""):
                     const statusEl = document.getElementById("bio-status");
                     try {
                         if (!window.PublicKeyCredential) {
-                            alert("Biometrics / WebAuthn not supported on this browser.");
+                            statusEl.classList.remove("hidden");
+                            statusEl.innerText = "Biometrics / WebAuthn not supported on this browser.";
                             return;
                         }
                         statusEl.classList.remove("hidden");
@@ -1962,11 +2038,12 @@ async def admin_dashboard(pwd: str = ""):
                             localStorage.setItem("nexa_bio_registered", "true");
                             document.getElementById("bio-register-box").classList.add("hidden");
                             document.getElementById("bio-login-box").classList.remove("hidden");
-                            alert("Fingerprint registered! Click Option 2 to unlock.");
+                            statusEl.classList.remove("hidden");
+                            statusEl.innerText = "Fingerprint registered! Click Option 2 to unlock.";
                         }
                     } catch (e) {
-                        statusEl.classList.add("hidden");
-                        alert("Biometric registration failed or canceled. Use Option 1 (Password).");
+                        statusEl.classList.remove("hidden");
+                        statusEl.innerText = "Biometric registration failed or canceled. Use Option 1 (Password).";
                     }
                 }
 
@@ -1974,7 +2051,8 @@ async def admin_dashboard(pwd: str = ""):
                     const statusEl = document.getElementById("bio-status");
                     try {
                         if (!window.PublicKeyCredential) {
-                            alert("Biometrics / WebAuthn not supported on this browser.");
+                            statusEl.classList.remove("hidden");
+                            statusEl.innerText = "Biometrics / WebAuthn not supported on this browser.";
                             return;
                         }
                         statusEl.classList.remove("hidden");
@@ -1987,13 +2065,14 @@ async def admin_dashboard(pwd: str = ""):
                         });
                         statusEl.classList.add("hidden");
                         if (credential) {
-                            alert("Biometric verified! Please enter your Master Admin Password in Option 1 to complete login.");
+                            statusEl.classList.remove("hidden");
+                            statusEl.innerText = "Biometric verified! Enter your Master Admin Password in Option 1 to complete login.";
                             const pwdInput = document.querySelector('input[name="pwd"]');
                             if (pwdInput) pwdInput.focus();
                         }
                     } catch (e) {
-                        statusEl.classList.add("hidden");
-                        alert("Biometric verification failed or canceled. Use Option 1 (Password).");
+                        statusEl.classList.remove("hidden");
+                        statusEl.innerText = "Biometric verification failed or canceled. Use Option 1 (Password).";
                     }
                 }
             </script>
@@ -2171,6 +2250,7 @@ async def admin_dashboard(pwd: str = ""):
                 <div class="space-y-4">
                     <textarea id="broadcast-msg" placeholder="Write your platform announcement or new feature update here..." rows="3" class="w-full bg-slate-950 border border-slate-800 rounded-xl p-4 text-white focus:outline-none focus:border-blue-500 text-sm" required></textarea>
                     <button type="button" onclick="sendBroadcast()" class="bg-blue-600 hover:bg-blue-500 text-white px-6 py-2.5 rounded-xl text-sm font-semibold transition shadow-lg shadow-blue-600/30">Broadcast Message Now</button>
+                    <p id="admin-notice" class="text-xs text-blue-300"></p>
                 </div>
             </section>
 
@@ -2286,6 +2366,11 @@ async def admin_dashboard(pwd: str = ""):
         <script>
             const ADMIN_PWD = "{safe_js_pwd}";
 
+            function setNotice(msg) {{
+                const el = document.getElementById("admin-notice");
+                if (el) el.innerText = msg;
+            }}
+
             function openSupportModal(ticketId, userId) {{
                 document.getElementById("supportTicketId").value = ticketId;
                 document.getElementById("supportUserId").value = userId;
@@ -2311,14 +2396,13 @@ async def admin_dashboard(pwd: str = ""):
                     }});
                     const data = await resp.json();
                     if (data.status === "success") {{
-                        alert("Support reply sent successfully to customer!");
                         closeSupportModal();
                         window.location.reload();
                     }} else {{
-                        alert("Error: " + (data.message || "Failed to send reply"));
+                        setNotice("Error: " + (data.message || "Failed to send reply"));
                     }}
                 }} catch (err) {{
-                    alert("Network error: " + err);
+                    setNotice("Network error: " + err);
                 }}
             }}
 
@@ -2347,21 +2431,20 @@ async def admin_dashboard(pwd: str = ""):
                     }});
                     const data = await resp.json();
                     if (data.status === "success") {{
-                        alert("Successfully synced tier to Tier " + tier + " for " + months + " month(s)! Notification sent to owner.");
                         closeSyncModal();
                         window.location.reload();
                     }} else {{
-                        alert("Error: " + (data.message || "Failed to sync"));
+                        setNotice("Error: " + (data.message || "Failed to sync"));
                     }}
                 }} catch (err) {{
-                    alert("Network error: " + err);
+                    setNotice("Network error: " + err);
                 }}
             }}
 
             async function sendBroadcast() {{
                 const msg = document.getElementById("broadcast-msg").value;
                 if (!msg) {{
-                    alert("Please write a message first.");
+                    setNotice("Please write a message first.");
                     return;
                 }}
                 try {{
@@ -2372,20 +2455,20 @@ async def admin_dashboard(pwd: str = ""):
                     }});
                     const data = await resp.json();
                     if (data.status === "success") {{
-                        alert("Broadcast successfully sent to " + data.sent + " store owners!");
+                        setNotice("Broadcast successfully sent to " + data.sent + " store owners!");
                         document.getElementById("broadcast-msg").value = "";
                     }} else {{
-                        alert("Error: " + (data.message || "Failed to broadcast"));
+                        setNotice("Error: " + (data.message || "Failed to broadcast"));
                     }}
                 }} catch (e) {{
-                    alert("Network error sending broadcast: " + e);
+                    setNotice("Network error sending broadcast: " + e);
                 }}
             }}
 
             async function registerBiometrics() {{
                 try {{
                     if (!window.PublicKeyCredential) {{
-                        alert("Biometrics not supported on this device.");
+                        setNotice("Biometrics not supported on this device.");
                         return;
                     }}
                     const newCredential = await navigator.credentials.create({{
@@ -2404,10 +2487,10 @@ async def admin_dashboard(pwd: str = ""):
                     }});
                     if (newCredential) {{
                         localStorage.setItem("nexa_bio_unlocked", "true");
-                        alert("Biometric passkey registered successfully on this browser!");
+                        setNotice("Biometric passkey registered successfully on this browser!");
                     }}
                 }} catch (e) {{
-                    alert("Biometric registration failed or canceled.");
+                    setNotice("Biometric registration failed or canceled.");
                 }}
             }}
         </script>
@@ -2824,10 +2907,11 @@ async def generate_professor_economic_advice(update: Update, context: ContextTyp
     - NEVER expose your rhetorical techniques or announce what you are doing (NEVER say things like "hook እያደረግኩ ነው", "subliminal እየተጠቀምኩ ነው", or "እንደ AI አማካሪ..."). Speak directly with authentic authority, warmth, and executive presence.
     - Use subtle, high-trust business psychology naturally: highlight the real cost of missed customers, the quiet advantage of speed and 24/7 availability, and clear, achievable next steps that build momentum and confidence.
     - Keep the conversation genuinely interactive: build directly on what the user said previously, give concrete actionable advice tailored to their exact situation, address licensing/tax/receipt professionalism smoothly where relevant, and end with a natural, thought-provoking question that moves their business decision forward.
-    - Mention Nexa capabilities (`/register` for a 24/7 automated sales bot, `/partner` for the 25% referral commission) only when genuinely helpful and seamless.
+    - Mention Nexa capabilities (`/register` for a 24/7 automated sales bot, `/update` to update catalog/inventory, `/partner` for the 25% referral commission) only when genuinely helpful and seamless.
 
     Selected Focus Area: {business_type}
     {existing_store_info}
+    {announcements_context}
     """
 
     advice_reply = (
@@ -2933,20 +3017,22 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "5️⃣ /leads — የደንበኞችዎን መረጃ፣ ስልክ እና ሰዓት ይመልከቱ\n"
         "6️⃣ /summary — የገቢ እና የጎብኚዎች ማጠቃለያ\n"
         "7️⃣ /setphone — የንግድ ስልክ ቁጥርዎን ያስገቡ ወይም ይቀይሩ\n"
-        "8️⃣ /support — የደንበኞች ድጋፍ\n"
-        "9️⃣ /pay — አባልነትዎን ያሻሽሉ"
+        "8️⃣ /update — የቀድሞ ካታሎግዎን ይመልከቱ እና ኢንቬንቶሪ ያዘምኑ\n"
+        "9️⃣ /support — የደንበኞች ድጋፍ\n"
+        "🔟 /pay — አባልነትዎን ያሻሽሉ"
     )
 
     keyboard = [
         [InlineKeyboardButton("⚡ የንግድ ቻት አማካሪ — አሁኑኑ ያውሩ (/advice)", callback_data="business_advice_menu")],
         [InlineKeyboardButton("💎 አዲስ የ AI ቦት ፍጠር (/register)", callback_data="start_register")],
-        [InlineKeyboardButton("🚀 አባልነት ያሻሽሉ (ክፍያ ይፈጽሙ)", callback_data="buy_pro")],
+        [InlineKeyboardButton("🚀 አባልነት ያሻሽሉ (ክፍያ ይፈጽሙ — /pay)", callback_data="buy_pro")],
+        [InlineKeyboardButton("📦 ኢንቬንቶሪ ያዘምኑ (/update)", callback_data="start_update_inventory")],
         [InlineKeyboardButton("🤝 Nexa Partnership (25% ኮሚሽን ፕሮግራም)", callback_data="partner_menu")],
         [InlineKeyboardButton("🤖 ቦቶቼን አስተዳድር (/mybots)", callback_data="view_my_bots")],
         [InlineKeyboardButton("📋 የደንበኞች Leads (/leads)", callback_data="view_leads")],
         [InlineKeyboardButton("📊 የገቢ ማጠቃለያ (/summary)", callback_data="view_summary")],
         [InlineKeyboardButton("📞 ስልክ ቁጥር ማስተካከያ (/setphone)", callback_data="change_partner_phone"),
-         InlineKeyboardButton("🎧 ድጋፍ / Support", callback_data="support_menu")],
+         InlineKeyboardButton("🎧 ድጋፍ / Support (/support)", callback_data="support_menu")],
     ]
     await update.effective_message.reply_text(welcome_text, reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -3309,30 +3395,253 @@ async def weekly_summary_command(update: Update, context: ContextTypes.DEFAULT_T
     await update.effective_message.reply_text(weekly_text, parse_mode="Markdown")
 
 
+async def prompt_store_inventory_editor(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    store_record: dict,
+):
+    """Shows the merchant's existing/past inventory clearly and enters EDIT_INVENTORY state."""
+    bot_token = str(store_record.get("bot_token") or "")
+    store_name = str(store_record.get("store_name") or "Nexa Store")
+    past_inventory = str(store_record.get("inventory_data") or "").strip()
+
+    context.user_data["target_bot_token_for_inventory"] = bot_token
+    context.user_data["target_store_name_for_inventory"] = store_name
+
+    past_display = past_inventory[:2200] if past_inventory else "ምንም የቀድሞ ካታሎግ አልተመዘገበም።"
+    if len(past_inventory) > 2200:
+        past_display += "\n... (የቀረው ዝርዝር ተቀጥሏል)"
+
+    msg_text = (
+        f"📦 **የ `{store_name}` ካታሎግ / ኢንቬንቶሪ ማሻሻያ**\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🗂️ **የቀድሞ ያስገቡት ኢንቬንቶሪ (Past Inventory):**\n"
+        f"```\n{past_display}\n```\n"
+        f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"✏️ **አዲሱን ወይም የተሻሻለውን ሙሉ የዕቃ/አገልግሎት ዝርዝር አሁን ይጻፉልኝ ወይም ይለጥፉልኝ።**\n"
+        f"_(የቀድሞውን ዝርዝር ኮፒ አድርገው በማስተካከል ወይም አዲስ ዝርዝር በመጻፍ መላክ ይችላሉ፤ ለመሰረዝ `/cancel` ይበሉ።)_"
+    )
+
+    target_msg = update.callback_query.message if update.callback_query else update.effective_message
+    if update.callback_query:
+        try:
+            await target_msg.edit_text(msg_text, parse_mode="Markdown")
+        except Exception:
+            await target_msg.reply_text(msg_text, parse_mode="Markdown")
+    else:
+        await target_msg.reply_text(msg_text, parse_mode="Markdown")
+
+    return EDIT_INVENTORY
+
+
+async def select_inventory_bot_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles selecting which store's past inventory to view and update."""
+    query = update.callback_query
+    if not query:
+        return EDIT_INVENTORY
+    await query.answer()
+
+    data = query.data or ""
+    if data.startswith("upd_inv_apply_"):
+        bot_token = data.replace("upd_inv_apply_", "", 1)
+        new_inv = context.user_data.pop("pending_inline_inventory", "")
+        if supabase and bot_token and new_inv:
+            await asyncio.to_thread(
+                lambda: supabase.table("stores")
+                .update({"inventory_data": new_inv})
+                .eq("bot_token", bot_token)
+                .execute()
+            )
+            await query.message.edit_text(
+                f"✅ **ካታሎጉ በተሳካ ሁኔታ ተዘምኗል!**\n\n📦 **አዲሱ ኢንቬንቶሪ:**\n{new_inv[:1500]}",
+                parse_mode="Markdown",
+            )
+        return ConversationHandler.END
+
+    bot_token = data.replace("upd_inv_select_", "", 1)
+    if not supabase or not bot_token:
+        await query.message.reply_text("⚠️ መደብሩን ማግኘት አልተቻለም። እባክዎ `/update` እንደገና ይሞክሩ።")
+        return ConversationHandler.END
+
+    res = await asyncio.to_thread(
+        lambda: supabase.table("stores")
+        .select("bot_token, store_name, inventory_data")
+        .eq("bot_token", bot_token)
+        .limit(1)
+        .execute()
+    )
+    if not res.data:
+        await query.message.reply_text("⚠️ የተመረጠው መደብር አልተገኘም።")
+        return ConversationHandler.END
+
+    return await prompt_store_inventory_editor(update, context, res.data[0])
+
+
+async def receive_updated_inventory(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Saves the user's updated inventory text and confirms the update."""
+    raw_new_inventory = (update.effective_message.text or "").strip()
+    if not raw_new_inventory:
+        await update.effective_message.reply_text("⚠️ እባክዎ አዲሱን ወይም የተሻሻለውን የካታሎግ ጽሑፍ ይጻፉ:")
+        return EDIT_INVENTORY
+
+    bot_token = context.user_data.get("target_bot_token_for_inventory")
+    store_name = context.user_data.get("target_store_name_for_inventory") or "Nexa Store"
+    owner_id = str(update.effective_user.id)
+
+    if not bot_token and supabase:
+        res = await asyncio.to_thread(
+            lambda: supabase.table("stores")
+            .select("bot_token, store_name")
+            .eq("owner_telegram_id", owner_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            bot_token = res.data[0]["bot_token"]
+            store_name = res.data[0].get("store_name", store_name)
+
+    if not bot_token or not supabase:
+        await update.effective_message.reply_text("❌ የመደብር መረጃ አልተገኘም። እባክዎ `/update` እንደገና ይሞክሩ።")
+        context.user_data.pop("target_bot_token_for_inventory", None)
+        context.user_data.pop("target_store_name_for_inventory", None)
+        return ConversationHandler.END
+
+    await update.effective_message.reply_text("🔄 አዲሱን ኢንቬንቶሪ በማደራጀት እና በማስቀመጥ ላይ ነኝ...")
+
+    structured_inventory = raw_new_inventory
+    if _has_any_llm_key():
+        try:
+            structured_inventory = await generate_ai_text(
+                prompt=(
+                    "You are an expert retail/catalog structurer. Format this updated inventory/catalog clearly "
+                    "with clean item names, prices/details, and structure while keeping all user information accurate:\n\n"
+                    f"{raw_new_inventory}"
+                ),
+                temperature=0.2,
+                max_output_tokens=1000,
+            )
+        except Exception as e:
+            logger.error(f"Updated inventory AI formatting error: {e}")
+
+    try:
+        await asyncio.to_thread(
+            lambda: supabase.table("stores")
+            .update({"inventory_data": structured_inventory})
+            .eq("bot_token", bot_token)
+            .execute()
+        )
+        await update.effective_message.reply_text(
+            f"✅ **የ `{store_name}` ኢንቬንቶሪ / ካታሎግ በተሳካ ሁኔታ ተሻሽሏል!**\n\n"
+            f"📦 **የተቀመጠው አዲስ ዝርዝር:**\n{structured_inventory[:1800]}",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        logger.error(f"Save updated inventory error: {e}")
+        await update.effective_message.reply_text(f"⚠️ ኢንቬንቶሪ ማስቀመጥ አልተቻለም: {str(e)}")
+
+    context.user_data.pop("target_bot_token_for_inventory", None)
+    context.user_data.pop("target_store_name_for_inventory", None)
+    return ConversationHandler.END
+
+
 async def update_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Starts interactive inventory update: selects store if multiple, displays current/past inventory, and awaits updated text."""
+    context.user_data.pop("advice_step", None)
     owner_id = str(update.effective_user.id)
     if not supabase:
         await update.effective_message.reply_text("የዳታቤዝ ግንኙነት የለም።")
-        return
+        return ConversationHandler.END
 
-    text_content = (update.effective_message.text or "").replace("/update", "", 1).strip()
-    if not text_content:
-        await update.effective_message.reply_text(
-            "⚠️ እባክዎ ማሻሻል የሚፈልጉትን አዲስ የዕቃ ዝርዝር ወይም ካታሎግ ከ `/update` ትዕዛዝ ጋር አብረው ይጻፉ።\n\n"
-            "ምሳሌ: `/update 1. የቤት እቃዎች - 5000 ብር`"
-        )
-        return
+    inline_text = (update.effective_message.text or "").replace("/update", "", 1).strip()
 
     try:
         res = await asyncio.to_thread(
-            lambda: supabase.table("stores").update({"inventory_data": text_content}).eq("owner_telegram_id", owner_id).execute()
+            lambda: supabase.table("stores")
+            .select("bot_token, store_name, inventory_data")
+            .eq("owner_telegram_id", owner_id)
+            .execute()
         )
-        if res.data:
-            await update.effective_message.reply_text("✅ የዕቃ ዝርዝርዎ እና ካታሎግዎ በተሳካ ሁኔታ ተሻሽሏል!")
-            return
+        stores = res.data or []
+        if not stores:
+            await update.effective_message.reply_text(
+                "⚠️ እስካሁን የተመዘገበ መደብር ወይም ቦት አልተገኘም። አዲስ ቦት ለመፍጠር /register ይጠቀሙ።"
+            )
+            return ConversationHandler.END
+
+        # If user already typed `/update <new catalog>` inline, apply immediately to their store(s)
+        if inline_text:
+            structured_inventory = inline_text
+            if _has_any_llm_key():
+                try:
+                    structured_inventory = await generate_ai_text(
+                        prompt=(
+                            "Clean up, re-organize, and format this updated store catalog/inventory into a clear, "
+                            "structured markdown format while preserving every item, price, and detail:\n\n"
+                            f"{inline_text}"
+                        ),
+                        temperature=0.2,
+                        max_output_tokens=1000,
+                    )
+                except Exception as ai_err:
+                    logger.error(f"Inline inventory update AI formatting error: {ai_err}")
+
+            if len(stores) == 1:
+                bt = stores[0]["bot_token"]
+                await asyncio.to_thread(
+                    lambda: supabase.table("stores")
+                    .update({"inventory_data": structured_inventory})
+                    .eq("bot_token", bt)
+                    .execute()
+                )
+                await update.effective_message.reply_text(
+                    f"✅ **የ `{stores[0]['store_name']}` ካታሎግ / ኢንቬንቶሪ በተሳካ ሁኔታ ተሻሽሏል!**\n\n"
+                    f"📦 **አዲሱ የካታሎግ ዝርዝር:**\n{structured_inventory[:1500]}",
+                    parse_mode="Markdown",
+                )
+            else:
+                context.user_data["pending_inline_inventory"] = structured_inventory
+                keyboard = [
+                    [
+                        InlineKeyboardButton(
+                            f"📦 {st['store_name']}",
+                            callback_data=f"upd_inv_apply_{st['bot_token']}",
+                        )
+                    ]
+                    for st in stores
+                ]
+                await update.effective_message.reply_text(
+                    "📦 **የትኛውን መደብር ካታሎግ (Inventory) ማዘመን ይፈልጋሉ?**\n"
+                    "ለማዘመን ከታች ካሉት መደብሮች አንዱን ይምረጡ:",
+                    reply_markup=InlineKeyboardMarkup(keyboard),
+                    parse_mode="Markdown",
+                )
+            return ConversationHandler.END
+
+        if len(stores) == 1:
+            return await prompt_store_inventory_editor(update, context, stores[0])
+
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    f"📦 {st['store_name']}",
+                    callback_data=f"upd_inv_select_{st['bot_token']}",
+                )
+            ]
+            for st in stores
+        ]
+        keyboard.append([InlineKeyboardButton("🔙 ወደ ዋና ገጽ", callback_data="start_menu")])
+        await update.effective_message.reply_text(
+            "📦 **የዕቃ ዝርዝር / ካታሎግ ማሻሻያ (/update)**\n\n"
+            "እባክዎ የቀድሞ ካታሎግዎን ለማየት እና ለማሻሻል መደብርዎን ይምረጡ:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
+        )
+        return EDIT_INVENTORY
     except Exception as e:
-        logger.error(f"Update error: {e}")
-    await update.effective_message.reply_text("⚠️ ምንም ንቁ መደብር አልተገኘም ወይም ስህተት አጋጥሟል።")
+        logger.error(f"Update inventory command error: {e}")
+        await update.effective_message.reply_text(f"⚠️ የካታሎግ መረጃ ማምጣት አልተቻለም: {str(e)}")
+        return ConversationHandler.END
 
 
 # -------------------------------------------------------------------
@@ -3659,7 +3968,7 @@ async def receive_store_phone(update: Update, context: ContextTypes.DEFAULT_TYPE
     tier_info = TIER_CONFIG.get(plan_tier, TIER_CONFIG[1])
     tier4_link_section = ""
     extra_buttons = [
-        [InlineKeyboardButton("🚀 አባልነት ማሻሻያ (Upgrade / Pay)", callback_data="buy_pro")],
+        [InlineKeyboardButton("🚀 አባልነት ማሻሻያ (Upgrade / Pay — /pay)", callback_data="buy_pro")],
         [InlineKeyboardButton("⚡ የንግድ ቻት አማካሪ (/advice)", callback_data="business_advice_menu")],
         [InlineKeyboardButton("📊 የጎብኚዎች ማጠቃለያ (/summary)", callback_data="view_summary")],
     ]
@@ -3838,7 +4147,10 @@ async def start_voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def cancel_registration(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text("❌ ምዝገባው ተሰርዟል። ዝግጁ ሲሆኑ /register ይጠቀሙ።")
+    context.user_data.pop("target_bot_token_for_inventory", None)
+    context.user_data.pop("target_store_name_for_inventory", None)
+    context.user_data.pop("pending_inline_inventory", None)
+    await update.effective_message.reply_text("❌ ምዝገባው ወይም ማሻሻያው ተሰርዟል። ዝግጁ ሲሆኑ /register ወይም /update ይጠቀሙ።")
     return ConversationHandler.END
 
 
@@ -3907,16 +4219,15 @@ async def ai_voice_call_webhook(bot_token: str, request: Request):
         status_code = "not_found" if err_reason == "Store not found" else ("paused" if "stopped" in (err_reason or "") else "unauthorized")
         return {"status": status_code, "message": err_reason}
 
-    inventory = store.get("inventory_data", "")
     store_name = store.get("store_name", "Nexa Store")
 
     system_prompt = (
         "You are Nexa AI Master Assistant and Business Advisor. Analyze the user's intent from their Amharic or English message. "
         "If they ask about business growth, sales, pricing, profit, licensing/tax compliance, or strategy, classify as 'advice'. "
-        "Otherwise guide them smoothly to the right command (/advice, /mybots, /leads, /summary, /support, /register, /upgrade, /partner, /setphone). "
+        "Otherwise guide them smoothly to the right command (/advice, /mybots, /leads, /summary, /support, /register, /upgrade, /partner, /setphone, /update). "
         "CRITICAL AMHARIC RULE: Write 'reply' strictly in polished, natural, fluent, grammatically flawless, and spelling-accurate Ethiopian Amharic. "
         "Never use awkward spelling (like 'የነግድ ማስተዳደርአ'), English filler, or meta-commentary about AI or persuasion techniques. "
-        "Classify into: 'advice', 'mybots', 'leads', 'summary', 'weekly', 'support', 'register', 'upgrade', 'partner', 'setphone', 'general'. "
+        "Classify into: 'advice', 'mybots', 'leads', 'summary', 'weekly', 'support', 'register', 'upgrade', 'partner', 'setphone', 'update', 'general'. "
         'Return strictly valid JSON: {"intent": "category", "reply": "polished, natural Amharic response guiding them clearly"}'
     )
 
@@ -3976,6 +4287,22 @@ class StatusUpdateModel(BaseModel):
     months: int = 1
     voice_ai_active: bool | None = None
     pwd: str = ""
+
+
+class SupportReplyModel(BaseModel):
+    ticket_id: str | int | None = None
+    user_id: str | int
+    reply: str
+    pwd: str = ""
+
+
+class AffiliatePayoutModel(BaseModel):
+    partner_id: str | int
+    amount_paid: float
+    reference_note: str | None = "Manual Telebirr Transfer"
+    pwd: str = ""
+
+
 @app.post("/admin/update-status")
 @app.post("/admin/status")
 async def admin_update_status(data: StatusUpdateModel, x_admin_password: str | None = Header(None)):
@@ -4119,7 +4446,6 @@ async def admin_broadcast(data: BroadcastModel, x_admin_password: str | None = H
             asyncio.to_thread(lambda: supabase.table("subscriptions").select("user_id, is_pro").execute()),
         )
 
-        # Safely query optional 'visitors' table so missing PGRST205 table never blocks broadcasts
         visitors_data: list[dict] = []
         try:
             vis_res = await asyncio.to_thread(lambda: supabase.table("visitors").select("user_id").execute())
@@ -4131,7 +4457,6 @@ async def admin_broadcast(data: BroadcastModel, x_admin_password: str | None = H
             else:
                 logger.warning(f"⚠️ Visitors table query warning during broadcast: {vis_err}")
 
-        # Also gather known Telegram user IDs from leads/partners when available as additional reach
         if target_mode in ("all", "visitors", "users"):
             for table_name, col_name in (("leads", "visitor_telegram_id"), ("partners", "partner_id")):
                 try:
@@ -4457,6 +4782,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await leads_command(update, context)
     elif data == "start_register":
         await register_start(update, context)
+    elif data == "start_update_inventory":
+        await update_command(update, context)
     elif data == "upload_receipt":
         await query.message.reply_text("📸 እባክዎ የክፍያ ደረሰኝ ፎቶ (Screenshot) ይላኩ።")
     elif data.startswith("copy_acc_"):
@@ -4569,312 +4896,224 @@ async def handle_receipt_photo(update: Update, context: ContextTypes.DEFAULT_TYP
                     "reference_id": ref_id,
                     "amount": expected_amount_str,
                     "channel": order["channel"],
-                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "payer_name": expected_payer_name,
+                    "payer_phone": expected_payer_phone,
                 }).execute())
+
                 await asyncio.to_thread(lambda: supabase.table("subscriptions").upsert({
                     "user_id": str(user_id),
                     "is_pro": True,
                     "plan_tier": store_tier,
-                    "credits_remaining": 999999,
+                    "credits_remaining": TIER_CONFIG.get(store_tier, TIER_CONFIG[1])["credits"],
                     "trial_expires": expires_at.isoformat(),
                 }).execute())
-                await asyncio.to_thread(lambda: supabase.table("pending_orders").delete().eq("user_id", str(user_id)).execute())
 
                 await record_affiliate_commission_and_revenue(
                     user_id=str(user_id),
-                    amount_etb=float(expected_amount_str),
+                    amount_etb=clean_expected,
                     plan_tier=store_tier,
                     order_id=order["order_id"],
-                    channel=order.get("destination_code", "TELEBIRR"),
+                    channel=order["channel"],
                     reference_id=ref_id,
                     bot_instance=context.bot,
                 )
-            except Exception as e:
-                logger.error(f"DB Error: {e}")
 
-        appreciation_msg = (
-            f"🎉 **ክፍያዎ በተሳካ ሁኔታ ተረጋግጧል! እናመሰግናለን!** ⭐🇪🇹\n\n"
-            f"✨ ሠላም **{expected_payer_name}**! ንግድዎ በብቃት እንዲቀጥል Nexa AI ከጎንዎ አብሮለታል። "
-            f"አሁን ሁሉም ፕሪሚየም አገልግሎቶች ሙሉ በሙሉ ተከፍተዋል!\n\n"
-            f"• የግብይት ማረጋገጫ ቁጥር: `{ref_id}`\n"
-            f"🚀 ቦቶችዎ ያለ ምንም ገደብ በሥራ ላይ ይገኛሉ!"
+                await asyncio.to_thread(lambda: supabase.table("pending_orders").delete().eq("user_id", str(user_id)).execute())
+            except Exception as e:
+                logger.error(f"Subscription activation error: {e}")
+
+        tier4_link_msg = ""
+        if int(order.get("plan_tier") or 1) >= 4 and supabase:
+            try:
+                st_q = await asyncio.to_thread(
+                    lambda: supabase.table("stores").select("business_phone, owner_phone, bot_token").eq("owner_telegram_id", str(user_id)).limit(1).execute()
+                )
+                if st_q.data:
+                    st_phone = st_q.data[0].get("business_phone") or st_q.data[0].get("owner_phone") or ""
+                    st_tok = st_q.data[0].get("bot_token") or ""
+                    exclusive_url = build_merchant_exclusive_call_url(phone=st_phone, bot_token=st_tok)
+                    tier4_link_msg = f"\n🔗 **የእርስዎ ብቻ የ Tier 4 Call Link (ለመቅዳት ይጫኑ):**\n`{exclusive_url}`\n"
+            except Exception:
+                pass
+
+        await update.effective_message.reply_text(
+            f"🎉 **የክፍያ ደረሰኝ በ AI-OCR ተረጋግጧል!**\n"
+            f"• ማጣቀሻ ቁጥር (Ref ID): `{ref_id}`\n"
+            f"• የተከፈለው መጠን: `{expected_amount_str} ብር`\n"
+            f"{tier4_link_msg}\n"
+            f"⭐ የፕሮ አባልነትዎ በሥራ ላይ ውሏል። ደንበኞችዎን ማስተናገድ ይችላሉ!",
+            parse_mode="Markdown",
         )
-        await update.effective_message.reply_text(appreciation_msg, parse_mode="Markdown")
     else:
+        photo_file_id = update.message.photo[-1].file_id
         if supabase:
             try:
-                store_tier = 1
-                s_res = await asyncio.to_thread(lambda: supabase.table("stores").select("plan_tier").eq("owner_telegram_id", str(user_id)).limit(1).execute())
-                if s_res.data:
-                    store_tier = int(s_res.data[0].get("plan_tier") or 1)
-
                 await asyncio.to_thread(lambda: supabase.table("manual_review_queue").insert({
                     "user_id": str(user_id),
                     "order_id": order["order_id"],
+                    "expected_amount": expected_amount_str,
+                    "detected_amount": detected_amount_str or "Unreadable",
+                    "channel": order["channel"],
+                    "reference_id": ref_id or "Unknown",
                     "payer_name": expected_payer_name,
                     "payer_phone": expected_payer_phone,
-                    "expected_amount": float(expected_amount_str),
-                    "detected_amount": float(detected_amount_str) if detected_amount_str else 0,
-                    "reference_id": ref_id or "MISMATCH",
-                    "screenshot_file_id": update.message.photo[-1].file_id,
-                    "plan_tier": store_tier,
+                    "screenshot_file_id": photo_file_id,
                     "status": "pending",
                 }).execute())
-            except Exception as q_err:
-                logger.error(f"Manual queue insert error: {q_err}")
-
-        if ADMIN_TELEGRAM_ID:
-            try:
-                await context.bot.forward_message(chat_id=ADMIN_TELEGRAM_ID, from_chat_id=update.effective_chat.id, message_id=update.message.message_id)
-            except Exception:
-                pass
-        frustration_fix_text = (
-            "⚠️ **የክፍያ ማረጋገጫው በራስ-ሰር ሊመሳሰል አልቻለም።**\n\n"
-            "💡 ደረሰኝዎ ወደ Nexa Web Admin Dashboard ተልቋል። አስተዳዳሪው በአጭር ጊዜ ውስጥ አረጋግጦ አካውንትዎን ያጸድቅልዎታል!"
-        )
-        await update.effective_message.reply_text(frustration_fix_text, parse_mode="Markdown")
-
-
-async def handle_master_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    voice = update.effective_message.voice
-    if not voice or not TELEGRAM_BOT_TOKEN:
-        return
-    await update.effective_message.reply_chat_action("typing")
-    transcribed_text = await transcribe_telegram_voice(TELEGRAM_BOT_TOKEN, voice.file_id)
-    if not transcribed_text:
-        await update.effective_message.reply_text("⚠️ የድምጽ መልዕክትዎን መተርጎም አልተቻለም። እባክዎ በጽሑፍ ይጻፉ ወይም እንደገና ይሞክሩ።")
-        return
-    await update.effective_message.reply_text(f"🎙️ *የተተረጎመ ድምጽ:* _{transcribed_text}_", parse_mode="Markdown")
-    await handle_master_message(update, context, override_text=transcribed_text)
-
-
-async def handle_master_message(update: Update, context: ContextTypes.DEFAULT_TYPE, override_text: str | None = None):
-    user_text = override_text if override_text is not None else (update.effective_message.text if update.effective_message else "")
-    if not user_text:
-        return
-
-    # 1. Nexa Elite Business Advisor Continuous Chat Flow
-    advice_step = context.user_data.get("advice_step")
-    if advice_step == "awaiting_business_type":
-        await ask_business_situation(update, context, user_text.strip())
-        return
-    elif advice_step in ["awaiting_situation", "mentoring_active"] and not user_text.startswith("/"):
-        await generate_professor_economic_advice(update, context, user_text.strip())
-        return
-
-    # 2. Support Ticket Flow
-    support_step = context.user_data.get("support_ticket_step")
-    if support_step == "awaiting_ticket_message":
-        ticket_msg = user_text.strip()
-        context.user_data.pop("support_ticket_step", None)
-        user_obj = update.effective_user
-        user_id = user_obj.id
-        username_str = f"@{user_obj.username}" if user_obj.username else "No Username"
-        full_name_str = f"{user_obj.first_name or ''} {user_obj.last_name or ''}".strip() or f"User {user_id}"
-
-        if supabase:
-            try:
-                await asyncio.to_thread(
-                    lambda: supabase.table("support_tickets").insert({
-                        "user_id": str(user_id),
-                        "username": username_str,
-                        "full_name": full_name_str,
-                        "message": ticket_msg,
-                        "status": "open",
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    }).execute()
-                )
             except Exception as e:
-                logger.error(f"Support ticket insert error: {e}")
-
-        if ADMIN_TELEGRAM_ID:
-            try:
-                await context.bot.send_message(
-                    chat_id=int(ADMIN_TELEGRAM_ID),
-                    text=(
-                        f"🎧 **NEW SUPPORT TICKET**\n\n"
-                        f"• Sender: **{full_name_str}** ({username_str})\n"
-                        f"• Telegram ID: `{user_id}`\n"
-                        f"• Question: {ticket_msg}"
-                    ),
-                    parse_mode="Markdown",
-                )
-            except Exception:
-                pass
+                logger.error(f"Manual review queue insert error: {e}")
 
         await update.effective_message.reply_text(
-            "✅ **የድጋፍ ቲኬትዎ (Support Ticket) በተሳካ ሁኔታ ተልኳል!**\n\n"
-            "የአስተዳደር ቡድናችን መልእክትዎን ተቀብሏል። በአጭር ጊዜ ውስጥ ምላሽ እንሰጥዎታለን። እናመሰግናለን!"
+            f"⚠️ **የክፍያ ደረሰኝ መጠን ወይም ዝርዝር ልዩነት ተፈጥሯል (Amount/Details Mismatch)**\n\n"
+            f"• የሚጠበቀው ክፍያ: `{expected_amount_str} ብር`\n"
+            f"• በደረሰኙ ላይ የተነበበው መጠን: `{detected_amount_str or 'Unreadable'}`\n\n"
+            f"ደረሰኝዎ በአስተዳዳሪው በኩል ለፍተሻ ተልኳል። እባክዎ ትንሽ ይጠብቁ ወይም ትክክለኛውን ደረሰኝ በድጋሚ ይላኩ።",
+            parse_mode="Markdown",
+        )
+
+
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles free-text messages on the master bot: support tickets, partner setup, payment flow, or AI mentor/guide."""
+    user = update.effective_user
+    user_id = str(user.id)
+    text_msg = (update.effective_message.text or "").strip()
+
+    if not text_msg:
+        return
+
+    if context.user_data.get("support_ticket_step") == "awaiting_ticket_message":
+        context.user_data.pop("support_ticket_step", None)
+        if supabase:
+            try:
+                await asyncio.to_thread(lambda: supabase.table("support_tickets").insert({
+                    "user_id": user_id,
+                    "message": text_msg,
+                    "status": "open",
+                }).execute())
+            except Exception as e:
+                logger.error(f"Support ticket save error: {e}")
+
+        await update.effective_message.reply_text(
+            "✅ **የድጋፍ ጥያቄዎ በተሳካ ሁኔታ ተልኳል!**\n\n"
+            "የእኛ ቡድን ጥያቄዎን ተመልክቶ በቅርብ ጊዜ መልስ ይሰጥዎታል። እናመሰግናለን!"
         )
         return
 
-    # 3. Partner Setup Flow
-    partner_setup_step = context.user_data.get("partner_setup_step")
-    if partner_setup_step == "awaiting_telebirr":
-        telebirr_phone = user_text.strip()
+    if context.user_data.get("partner_setup_step") == "awaiting_telebirr":
+        phone_clean = text_msg.replace(" ", "")
+        if not re.match(r"^0[79]\d{8}$", phone_clean):
+            await update.effective_message.reply_text(
+                "⚠️ ትክክለኛ የኢትዮጵያ ስልክ ቁጥር አይደለም። እባክዎ በ 09 ወይም በ 07 የሚጀምር 10 አሃዝ የቴሌብር ቁጥር ይጻፉ (ለምሳሌ: 0911223344):"
+            )
+            return
+
         context.user_data.pop("partner_setup_step", None)
-        user_obj = update.effective_user
-        user_id = user_obj.id
-        user_name = f"{user_obj.first_name or ''} {user_obj.last_name or ''}".strip() or "Partner"
-        tg_username = f"@{user_obj.username}" if user_obj.username else "No Username"
+        full_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or f"Partner {user_id}"
 
         if supabase:
             try:
-                await asyncio.to_thread(
-                    lambda: supabase.table("partners").upsert({
-                        "partner_id": str(user_id),
-                        "partner_name": user_name,
-                        "telegram_username": tg_username,
-                        "telebirr_number": telebirr_phone,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }, on_conflict="partner_id").execute()
-                )
+                await asyncio.to_thread(lambda: supabase.table("partners").upsert({
+                    "partner_id": user_id,
+                    "partner_name": full_name,
+                    "telebirr_number": phone_clean,
+                }, on_conflict="partner_id").execute())
             except Exception as e:
-                logger.error(f"Partner upsert error: {e}")
+                logger.error(f"Partner save error: {e}")
+                await update.effective_message.reply_text("⚠️ የቴሌብር ቁጥር ማስቀመጥ አልተቻለም።")
+                return
 
-        bot_username = context.bot.username or "nexa_bot"
-        ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
-
-        success_msg = (
-            f"✅ **እንኳን ደስ አለዎት! አሁን ኦፊሴላዊ የ Nexa Partner (Affiliate) ነዎት!**\n\n"
-            f"📞 የተመዘገበ የቴሌብር ቁጥር: `{telebirr_phone}`\n"
-            f"💰 ኮሚሽን: ማንኛውም ሰው በእርስዎ ሊንክ ገብቶ ሲመዝገብ ከክፍያው **1/4 (25%)** በቀጥታ ወደ እርስዎ ይገባል።\n\n"
-            f"🔗 **የእርስዎ ልዩ የማስታወቂያ ማገናኛ (Referral Link — ለመቅዳት ይጫኑ):**\n"
-            f"`{ref_link}`"
-        )
-        await update.effective_message.reply_text(success_msg, reply_markup=build_copy_url_keyboard(ref_link), parse_mode="Markdown")
+        await partner_command(update, context)
         return
 
-    # 4. Payment Verification Flow
-    payment_step = context.user_data.get("payment_step")
-    if payment_step == "awaiting_payer_name":
-        context.user_data["payer_name"] = user_text.strip()
+    pay_step = context.user_data.get("payment_step")
+    if pay_step == "awaiting_payer_name":
+        context.user_data["payer_name"] = text_msg
         context.user_data["payment_step"] = "awaiting_payer_phone"
         await update.effective_message.reply_text(
-            "📞 አሁን ደግሞ የቴሌብር ስልክ ቁጥርዎን (Telebirr Phone Number) ያስገቡ (ለምሳሌ: 09... ወይም 07...):",
+            "📞 **እባክዎ የሚጠቀሙበትን የቴሌብር ወይም የባንክ ስልክ ቁጥር ይጻፉ (09... ወይም 07...):**",
             parse_mode="Markdown",
         )
         return
-    elif payment_step == "awaiting_payer_phone":
-        phone = user_text.strip()
-        context.user_data["payer_phone"] = phone
-        context.user_data.pop("payment_step", None)
 
-        user_id = update.effective_user.id
-        owner_id = str(user_id)
-        tier_num = context.user_data.get("selected_tier", 1)
-        payer_name = context.user_data.get("payer_name", "Valued Customer")
-
-        store_name = "Nexa Store"
-        if supabase:
-            try:
-                store_res = await asyncio.to_thread(
-                    lambda: supabase.table("stores").select("store_name").eq("owner_telegram_id", owner_id).order("created_at", desc=True).limit(1).execute()
-                )
-                if store_res.data:
-                    store_name = store_res.data[0].get("store_name", "Nexa Store")
-            except Exception as e:
-                logger.error(f"Store fetch error: {e}")
-
-        tier_info = TIER_CONFIG.get(tier_num, TIER_CONFIG[1])
-        base_price = tier_info["price"]
-        exact_amount_etb = random.randint(base_price, base_price + 100)
-
-        partner_id = None
-        if supabase:
-            try:
-                ref_res = await asyncio.to_thread(
-                    lambda: supabase.table("referrals").select("partner_id").eq("referred_user_id", owner_id).execute()
-                )
-                if ref_res.data:
-                    partner_id = ref_res.data[0]["partner_id"]
-            except Exception as e:
-                logger.error(f"Referral check error: {e}")
-
-        channel_name, masked_account, _, channel_code = await select_optimal_payout_destination(exact_amount_etb, partner_id=partner_id)
-        order_id = f"NEXA-SECURE-{random.randint(1000, 9999)}"
-
-        if supabase:
-            try:
-                await asyncio.to_thread(
-                    lambda: supabase.table("pending_orders").upsert({
-                        "user_id": owner_id,
-                        "order_id": order_id,
-                        "amount": str(exact_amount_etb),
-                        "channel": channel_name,
-                        "destination_code": channel_code,
-                        "payer_name": payer_name,
-                        "payer_phone": phone,
-                        "status": "pending_payment",
-                    }, on_conflict="user_id").execute()
-                )
-                await asyncio.to_thread(
-                    lambda: supabase.table("stores").update({"plan_tier": tier_num}).eq("owner_telegram_id", owner_id).execute()
-                )
-            except Exception as e:
-                logger.error(f"Pending order save error: {e}")
-
-        partner_note = "⭐ (በአጋር/Affiliate ማስታወቂያ በኩል የተደረገ ክፍያ)" if partner_id else ""
-        invoice_text = (
-            f"💳 **የቴሌብር ክፍያ ዝርዝር — {tier_info['name']} ({store_name})** {partner_note}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"👤 ከፋይ: {payer_name} | 📞 `{phone}`\n"
-            f"• የሚከፈለው ትክክለኛ መጠን: **{exact_amount_etb:,} ብር**\n"
-            f"• የክፍያ መቀበያ ቁጥር: `{masked_account}`\n"
-            f"• የደረሰኝ ቁጥር: {order_id}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"📌 **ምን ማድረግ ይኖርብዎታል?**\n"
-            f"1. በስልክዎ የቴሌብር መተግበሪያ በመጠቀም ከላይ ወደተጠቀሰው ቁጥር `{masked_account}` ትክክለኛውን `{exact_amount_etb:,} ብር` ያስተላልፉ።\n"
-            f"2. ክፍያውን ከፈጸሙ በኋላ የሚደርሰውን የቴሌብር SMS ማረጋገጫ (Screenshot) እዚህ ይላኩ።\n"
-            f"3. የ AI-OCR ሲስተሙ ስምዎን፣ ስልክ ቁጥርዎን እና የትራንዛክሽን መጠንዎን አረጋግጦ አካውንትዎን ወዲያውኑ ይከፍትልዎታል።"
-        )
-
-        keyboard = [
-            [InlineKeyboardButton(f"📋 ቁጥር ቅዳ: {masked_account}", callback_data=f"copy_acc_{masked_account}")],
-            [InlineKeyboardButton("✅ ከፍያለሁ — ደረሰኝ ጫን", callback_data="upload_receipt")],
-        ]
-
-        await update.effective_message.reply_text(invoice_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-        return
-
-    if user_text.startswith("/"):
-        return
-
-    # 5. Registered Phone Number AI Query Interceptor
-    phone_candidates = re.findall(r"(?:\+251[79]\d{8}|0[79]\d{8})", user_text.replace(" ", ""))
-    if phone_candidates:
-        matched_stores = await lookup_registered_phone_stores(phone_candidates[0])
-        if matched_stores:
-            await update.effective_message.reply_chat_action("typing")
-            ai_phone_answer = await answer_registered_phone_with_ai(
-                raw_phone=phone_candidates[0],
-                user_question=user_text,
-                customer_lang="amharic",
-            )
-            await update.effective_message.reply_text(ai_phone_answer, parse_mode="Markdown")
+    if pay_step == "awaiting_payer_phone":
+        phone_clean = text_msg.replace(" ", "")
+        if not re.match(r"^0[79]\d{8}$", phone_clean):
+            await update.effective_message.reply_text("⚠️ ትክክለኛ የስልክ ቁጥር ያስገቡ (09... ወይም 07...):")
             return
 
-    # 6. Full AI Text Answering & Universal Nexa Guidance Engine
-    user_id_str = str(update.effective_user.id)
+        context.user_data["payer_phone"] = phone_clean
+        context.user_data.pop("payment_step", None)
+
+        tier_num = int(context.user_data.get("selected_tier") or 1)
+        tier_info = TIER_CONFIG.get(tier_num, TIER_CONFIG[1])
+        amount_int = int(tier_info["price"])
+
+        dest_name, masked_acc, final_amt, channel_code = await select_optimal_payout_destination(amount_int)
+        order_id = f"ORD-{user_id}-{random.randint(1000, 9999)}"
+
+        if supabase:
+            try:
+                await asyncio.to_thread(lambda: supabase.table("pending_orders").upsert({
+                    "user_id": user_id,
+                    "order_id": order_id,
+                    "amount": str(final_amt),
+                    "channel": channel_code,
+                    "plan_tier": tier_num,
+                    "payer_name": context.user_data.get("payer_name", ""),
+                    "payer_phone": phone_clean,
+                }, on_conflict="user_id").execute())
+            except Exception as e:
+                logger.error(f"Pending order upsert error: {e}")
+
+        copy_acc_val = masked_acc or "Telebirr / Bank"
+        pay_instructions = (
+            f"💳 **የክፍያ ማጠናቀቂያ (Payment Summary)**\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• የተመረጠው ዕቅድ: **{tier_info['name']}**\n"
+            f"• የሚከፈለው መጠን: **{final_amt:,} ብር**\n"
+            f"• የክፍያ መንገድ: **{dest_name}**\n"
+            f"• የመቀበያ ሂሳብ: `{copy_acc_val}`\n"
+            f"• የትዕዛዝ ቁጥር: `{order_id}`\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"ክፍያውን ከፈጸሙ በኋላ **የደረሰኝ ፎቶ (Screenshot)** ወዲያውኑ እዚህ ይላኩ!"
+        )
+        keyboard = [
+            [InlineKeyboardButton("📋 የሂሳብ ቁጥር ይቅዱ", callback_data=f"copy_acc_{copy_acc_val[:30]}")],
+            [InlineKeyboardButton("📸 ደረሰኝ ላክ", callback_data="upload_receipt")],
+        ]
+        await update.effective_message.reply_text(pay_instructions, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        return
+
+    if context.user_data.get("advice_step") == "mentoring_active":
+        await generate_professor_economic_advice(update, context, text_msg)
+        return
+
+    phone_matches = re.findall(r"(?:\+251|0)[79]\d{8}", text_msg.replace(" ", ""))
+    if phone_matches:
+        matched_stores = await lookup_registered_phone_stores(phone_matches[0])
+        if matched_stores:
+            phone_ai_reply = await answer_registered_phone_with_ai(
+                raw_phone=phone_matches[0],
+                user_question=text_msg,
+                customer_lang="amharic",
+            )
+            await update.effective_message.reply_text(phone_ai_reply, parse_mode="Markdown")
+            return
+
     user_store_context = ""
     if supabase:
         try:
-            u_stores = await asyncio.to_thread(
-                lambda: supabase.table("stores")
-                .select("store_name, plan_tier, business_phone, owner_phone, voice_ai_active")
-                .eq("owner_telegram_id", user_id_str)
-                .execute()
+            st_res = await asyncio.to_thread(
+                lambda: supabase.table("stores").select("store_name, plan_tier, business_phone").eq("owner_telegram_id", user_id).execute()
             )
-            if u_stores.data:
-                lines = []
-                for st in u_stores.data[:5]:
-                    ph = st.get("business_phone") or st.get("owner_phone") or "Not set"
-                    lines.append(
-                        f"- {st.get('store_name', 'Store')} (Tier {st.get('plan_tier', 1)}, Phone: {ph}, Voice: {st.get('voice_ai_active', True)})"
-                    )
-                user_store_context = "User's Registered Nexa Bots:\n" + "\n".join(lines)
-        except Exception as st_err:
-            logger.debug(f"User store context lookup skipped: {st_err}")
+            if st_res.data:
+                st_lines = [
+                    f"- Store: {s.get('store_name')} (Tier {s.get('plan_tier', 1)}, Phone: {s.get('business_phone') or 'N/A'})"
+                    for s in st_res.data[:5]
+                ]
+                user_store_context = "User's Registered Nexa Stores:\n" + "\n".join(st_lines)
+        except Exception as e:
+            logger.debug(f"Master AI user context lookup skipped: {e}")
 
     master_ai_prompt = f"""
     You are Nexa AI — the intelligent Master Assistant, Business Mentor, and Platform Guide for the Nexa AI Commerce Platform.
@@ -4887,7 +5126,7 @@ async def handle_master_message(update: Update, context: ContextTypes.DEFAULT_TY
     - /mybots : View registered bots, plan tiers, phone numbers, voice status, and Tier 4 exclusive call links.
     - /leads : View customer leads, phone numbers, timestamps, and one-by-one conversation logs.
     - /summary & /weekly_summary : View visitor counts, subscriptions, and weekly performance summaries.
-    - /update : Update a store's catalog/inventory text directly (`/update <new catalog>`).
+    - /update : Select a store, view its past/current inventory, and update the catalog/inventory text (`/update` or `/update <new catalog>`).
     - /setphone : Register or update a business phone number (`09...` or `07...`).
     - /stopvoice & /startvoice : Pause or resume Tier 4 AI Voice Concierge.
     - /upgrade or /pay : Upgrade plan across Tier 1 (1,000 ETB), Tier 2 (2,500 ETB), Tier 3 (5,000 ETB), and Tier 4 Foreign Client English Voice Concierge (7,000 ETB), then upload Telebirr receipt screenshot for AI-OCR or manual review.
@@ -4900,23 +5139,23 @@ async def handle_master_message(update: Update, context: ContextTypes.DEFAULT_TY
     Response Rules:
     - Write in clear, natural, helpful, grammatically accurate Ethiopian Amharic (or match the user's language if they write in clear English).
     - First directly and thoughtfully answer what the user asked using AI reasoning.
-    - Then provide clear, practical guidance on the exact Nexa commands or next steps that help them achieve their goal.
+    - Embed exact runnable slash commands like `/pay`, `/update`, `/register`, `/mybots`, `/leads`, `/setphone`, and `/support` directly inside the text just like `/pay` so users can tap/run them effortlessly without lag.
     - Never use awkward machine-translated words, English filler in Amharic replies, or meta-commentary about AI techniques.
     """
 
     await update.effective_message.reply_chat_action("typing")
-    ai_answer = "ሰላም! ጥያቄዎን ተቀብያለሁ — ስለ ንግድ፣ ስትራቴጂ፣ ህጋዊ አሰራር ወይም ስለ ቦት አጠቃቀም በቀጥታ መጠየቅ ይችላሉ። ለመጀመር /advice ወይም /register ይጠቀሙ።"
+    ai_answer = "ሰላም! ጥያቄዎን ተቀብያለሁ — ካታሎግ/ኢንቬንቶሪ ለማዘመን /update ፣ ለመክፈል /pay ፣ ቦት ለመፍጠር /register ይጠቀሙ።"
     if _has_any_llm_key():
         try:
             raw_ai_answer = await generate_ai_text(
-                prompt=user_text.strip(),
+                prompt=text_msg,
                 system_instruction=master_ai_prompt,
                 temperature=0.6,
                 max_output_tokens=900,
             )
             ai_answer = await self_verify_and_polish_reply(
                 draft_reply=raw_ai_answer,
-                user_question=user_text.strip(),
+                user_question=text_msg,
                 store_name="Nexa AI Master Bot",
                 inventory_data=master_ai_prompt[:1500],
                 customer_lang="amharic",
@@ -4926,8 +5165,8 @@ async def handle_master_message(update: Update, context: ContextTypes.DEFAULT_TY
 
     guide_keyboard = [
         [InlineKeyboardButton("⚡ የንግድ ቻት አማካሪ (/advice)", callback_data="business_advice_menu"),
-         InlineKeyboardButton("🤖 ቦት ፍጠር (/register)", callback_data="start_register")],
-        [InlineKeyboardButton("📱 ቦቶቼን አሳይ (/mybots)", callback_data="view_my_bots"),
+         InlineKeyboardButton("📦 ኢንቬንቶሪ ያዘምኑ (/update)", callback_data="start_update_inventory")],
+        [InlineKeyboardButton("🤖 ቦት ፍጠር (/register)", callback_data="start_register"),
          InlineKeyboardButton("🚀 ዕቅድ አሻሽል (/pay)", callback_data="buy_pro")],
     ]
     await update.effective_message.reply_text(
@@ -4935,43 +5174,24 @@ async def handle_master_message(update: Update, context: ContextTypes.DEFAULT_TY
         reply_markup=InlineKeyboardMarkup(guide_keyboard),
         parse_mode="Markdown",
     )
-    intent_result = {"intent": "general", "reply": "ሰላም! የንግድ እና የስትራቴጂ ቻት አማካሪ ለማግኘት /advice፣ ቦቶቻችሁን ለማስተዳደር /mybots፣ ወይም አዲስ ቦት ለመፍጠር /register የሚለውን ይጫኑ።"}
-    if _has_any_llm_key():
-        try:
-            raw_intent_json = await generate_ai_text(
-                prompt=user_text,
-                system_instruction=system_prompt,
-                temperature=0.3,
-                max_output_tokens=400,
-                json_mode=True,
-            )
-            intent_result = json.loads(raw_intent_json)
-        except Exception as e:
-            logger.error(f"Master message intent error: {e}")
 
-    intent = intent_result.get("intent")
-    if intent == "advice":
-        await generate_professor_economic_advice(update, context, user_text.strip())
-    elif intent == "mybots":
-        await my_bots_command(update, context)
-    elif intent == "leads":
-        await leads_command(update, context)
-    elif intent == "summary":
-        await summary_command(update, context)
-    elif intent == "weekly":
-        await weekly_summary_command(update, context)
-    elif intent == "support":
-        await support_command(update, context)
-    elif intent == "register":
-        await update.effective_message.reply_text("አዲስ ቦት ለመፍጠር /register የሚለውን ይጠቀሙ።")
-    elif intent == "upgrade":
-        await upgrade_command(update, context)
-    elif intent == "partner":
-        await partner_command(update, context)
-    elif intent == "setphone":
-        await setphone_command(update, context)
+
+async def handle_master_voice_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Transcribes voice notes sent to the master bot via Addis/Gemini/Groq STT and routes into chat/advice."""
+    if not update.message or not update.message.voice:
+        return
+    voice_id = update.message.voice.file_id
+    transcript = await transcribe_telegram_voice(TELEGRAM_BOT_TOKEN, voice_id)
+    if not transcript:
+        await update.effective_message.reply_text("⚠️ የድምጽ መልዕክቱን መረዳት አልተቻለም። እባክዎ በድጋሚ ይሞክሩ ወይም በጽሑፍ ይጻፉ።")
+        return
+
+    await update.effective_message.reply_text(f"🎙️ **የተሰማ ድምጽ:** _{transcript}_", parse_mode="Markdown")
+    if context.user_data.get("advice_step") == "mentoring_active":
+        await generate_professor_economic_advice(update, context, transcript)
     else:
-        await update.effective_message.reply_text(intent_result.get("reply", "ሰላም! ምን ልረዳዎ እችላለሁ? የንግድ ቻት አማካሪ ለማግኘት /advice ወይም ቦቶቻችሁን ለማየት /mybots ይጠቀሙ።"))
+        update.message._text = transcript
+        await handle_text_message(update, context)
 
 
 if telegram_app:
@@ -4980,6 +5200,8 @@ if telegram_app:
             CommandHandler("register", register_start),
             CallbackQueryHandler(register_start, pattern="^start_register$"),
             CommandHandler("setphone", setphone_command),
+            CommandHandler("update", update_command),
+            CallbackQueryHandler(update_command, pattern="^start_update_inventory$"),
         ],
         states={
             STORE_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_store_name)],
@@ -5002,6 +5224,10 @@ if telegram_app:
                 CallbackQueryHandler(select_phone_bot_callback, pattern="^change_phone_bot_"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_updated_phone),
             ],
+            EDIT_INVENTORY: [
+                CallbackQueryHandler(select_inventory_bot_callback, pattern="^upd_inv_"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_updated_inventory),
+            ],
         },
         fallbacks=[CommandHandler("cancel", cancel_registration)],
         per_message=False,
@@ -5014,7 +5240,6 @@ if telegram_app:
     telegram_app.add_handler(CommandHandler("upgrade", upgrade_command))
     telegram_app.add_handler(CommandHandler("pay", upgrade_command))
     telegram_app.add_handler(CommandHandler("leads", leads_command))
-    telegram_app.add_handler(CommandHandler("update", update_command))
     telegram_app.add_handler(CommandHandler("audit", audit_command))
     telegram_app.add_handler(CommandHandler("summary", summary_command))
     telegram_app.add_handler(CommandHandler("weekly_summary", weekly_summary_command))
@@ -5023,508 +5248,213 @@ if telegram_app:
     telegram_app.add_handler(CommandHandler("startvoice", start_voice_command))
     telegram_app.add_handler(conv_handler)
     telegram_app.add_handler(CallbackQueryHandler(button_handler))
-    telegram_app.add_handler(MessageHandler((filters.PHOTO | filters.VIDEO) & filters.CaptionRegex(r"^/addmedia"), handle_media_upload))
+    telegram_app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"/addmedia"), handle_media_upload))
+    telegram_app.add_handler(MessageHandler(filters.VIDEO & filters.CaptionRegex(r"/addmedia"), handle_media_upload))
     telegram_app.add_handler(MessageHandler(filters.PHOTO, handle_receipt_photo))
-    telegram_app.add_handler(MessageHandler(filters.VOICE, handle_master_voice))
-    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_master_message))
-
-    async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-        logger.error(f"Telegram bot update error: {context.error}", exc_info=context.error)
-
-    telegram_app.add_error_handler(_telegram_error_handler)
+    telegram_app.add_handler(MessageHandler(filters.VOICE, handle_master_voice_note))
+    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
 
 
-@app.on_event("startup")
-async def startup_event():
-    global http_client
-    if http_client is None:
-        http_client = httpx.AsyncClient(timeout=25.0)
-    if telegram_app:
-        await telegram_app.initialize()
-        await telegram_app.start()
-        if RENDER_EXTERNAL_URL:
-            await telegram_app.bot.set_webhook(url=f"{RENDER_EXTERNAL_URL}/webhook", secret_token=TELEGRAM_WEBHOOK_SECRET or None)
-
-    asyncio.create_task(run_ai_system_audit_and_heal())
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    if telegram_app:
-        await telegram_app.stop()
-        await telegram_app.shutdown()
-    if http_client:
-        await http_client.aclose()
-
-
+# -------------------------------------------------------------------
+# Master Bot & Tenant Bot Webhook Routes
+# -------------------------------------------------------------------
 @app.post("/webhook")
-async def telegram_webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(None)):
-    """Enforces strict Telegram Webhook Secret verification to block unauthorized webhook spoofing."""
-    if not TELEGRAM_WEBHOOK_SECRET or not x_telegram_bot_api_secret_token:
-        logger.warning("⚠️ Blocked Telegram webhook call missing secret token!")
-        raise HTTPException(status_code=403, detail="Missing Telegram Webhook Secret Token")
-    if not hmac.compare_digest(x_telegram_bot_api_secret_token.encode("utf-8"), TELEGRAM_WEBHOOK_SECRET.encode("utf-8")):
-        logger.warning("⚠️ Blocked unauthorized Telegram webhook call with invalid secret token!")
-        raise HTTPException(status_code=403, detail="Invalid Telegram Webhook Secret Token")
-
+async def master_webhook(request: Request):
+    """Receives updates for the master Nexa Telegram bot."""
     if not telegram_app:
-        raise HTTPException(status_code=503, detail="Telegram bot is not configured")
+        raise HTTPException(status_code=503, detail="Master bot not configured")
 
-    update = Update.de_json(await request.json(), telegram_app.bot)
+    if TELEGRAM_WEBHOOK_SECRET:
+        header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(header_secret.encode("utf-8"), TELEGRAM_WEBHOOK_SECRET.encode("utf-8")):
+            raise HTTPException(status_code=403, detail="Invalid webhook secret")
+
+    payload = await request.json()
+    update = Update.de_json(payload, telegram_app.bot)
     await telegram_app.process_update(update)
-    return {"status": "ok"}
+    return {"ok": True}
 
 
 @app.post("/tenant-webhook/{bot_token}")
-async def tenant_bot_webhook(bot_token: str, request: Request):
-    data = await request.json()
+async def tenant_webhook(bot_token: str, request: Request):
+    """Handles customer messages, photos, and voice notes for individual merchant bots."""
+    if not supabase:
+        return {"ok": True}
 
-    message = data.get("message", {})
-    chat_obj = message.get("chat", {})
-    chat_id = chat_obj.get("id")
-    user_text = message.get("text", "")
-    voice_obj = message.get("voice")
+    payload = await request.json()
+    message = payload.get("message") or payload.get("edited_message")
+    if not message:
+        return {"ok": True}
 
-    user_obj = message.get("from", {})
-    full_name = f"{user_obj.get('first_name', '')} {user_obj.get('last_name', '')}".strip()
-    if not full_name:
-        full_name = f"{chat_obj.get('first_name', '')} {chat_obj.get('last_name', '')}".strip()
-    username = user_obj.get("username") or chat_obj.get("username")
-    if full_name and username:
-        visitor_name = f"{full_name} (@{username})"
-    elif full_name:
-        visitor_name = full_name
-    elif username:
-        visitor_name = f"@{username}"
-    else:
-        visitor_name = f"User {chat_id}"
-
+    chat = message.get("chat") or {}
+    from_user = message.get("from") or {}
+    chat_id = chat.get("id")
     if not chat_id:
         return {"ok": True}
 
-    if not user_text and voice_obj and voice_obj.get("file_id"):
-        if http_client:
-            asyncio.create_task(http_client.post(
-                f"https://api.telegram.org/bot{bot_token}/sendChatAction",
-                json={"chat_id": chat_id, "action": "typing"},
-            ))
-        user_text = await transcribe_telegram_voice(bot_token, voice_obj["file_id"])
-        if not user_text:
-            if http_client:
-                await http_client.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
-                    "chat_id": chat_id,
-                    "text": "⚠️ የድምጽ መልዕክትዎን መተርጎም አልተቻለም። እባክዎ በጽሑፍ ይጻፉ።",
-                })
-            return {"ok": True}
+    visitor_id = str(from_user.get("id") or chat_id)
+    visitor_name = (
+        f"{from_user.get('first_name') or ''} {from_user.get('last_name') or ''}".strip()
+        or from_user.get("username")
+        or f"User {visitor_id}"
+    )
 
-    if not user_text:
+    store_res = await asyncio.to_thread(
+        lambda: supabase.table("stores").select("*").eq("bot_token", bot_token).limit(1).execute()
+    )
+    if not store_res.data:
         return {"ok": True}
 
-    store = None
-    if supabase:
-        try:
-            res = await asyncio.to_thread(lambda: supabase.table("stores").select("*").eq("bot_token", bot_token).execute())
-            if res.data:
-                store = res.data[0]
-        except Exception as e:
-            logger.error(f"Tenant store fetch error: {e}")
+    store = store_res.data[0]
+    store_name = store.get("store_name", "Nexa Store")
+    inventory_data = store.get("inventory_data", "")
+    tier_num = int(store.get("plan_tier") or 1)
+    owner_id = str(store.get("owner_telegram_id") or "")
 
-    if not store:
-        if http_client:
-            await http_client.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
+    has_access = await verify_active_access(owner_id) if owner_id else True
+    if not has_access and http_client:
+        await http_client.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json={
                 "chat_id": chat_id,
-                "text": "⚠️ Store configuration not found or inactive.",
-            })
-        return {"ok": True}
-
-    owner_id = store.get("owner_telegram_id")
-    if owner_id:
-        try:
-            is_active = await verify_active_access(int(owner_id))
-            if not is_active:
-                if http_client:
-                    await http_client.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
-                        "chat_id": chat_id,
-                        "text": "⚠️ **የዚህ መደብር የነጻ ሙከራ ጊዜ (3 Days Trial) አልቋል እንዲሁም ክፍያ አልተፈጸመም።** ባለቤቱ አባልነቱን እስከሚያሻሽል ድረስ የ AI አገልግሎቱ ጊዜያዊ ቆሟል።",
-                    })
-                return {"ok": True}
-        except Exception as sub_check_err:
-            logger.error(f"Tenant trial check error: {sub_check_err}")
-
-    if supabase:
-        async def _record_visitor_and_lead():
-            try:
-                await asyncio.gather(
-                    asyncio.to_thread(lambda: supabase.table("tenant_visitors").upsert({
-                        "bot_token": bot_token,
-                        "chat_id": str(chat_id),
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    }, on_conflict="bot_token,chat_id").execute()),
-                    asyncio.to_thread(lambda: supabase.table("leads").upsert({
-                        "bot_token": bot_token,
-                        "visitor_telegram_id": str(chat_id),
-                        "visitor_name": visitor_name,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }, on_conflict="bot_token,visitor_telegram_id").execute()),
-                )
-            except Exception as e:
-                logger.error(f"Visitor/Lead record error: {e}")
-
-        task = asyncio.create_task(_record_visitor_and_lead())
-        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-
-    if user_text == "/start":
-        if supabase:
-            asyncio.create_task(asyncio.to_thread(lambda: supabase.table("customer_languages").upsert({
-                "chat_id": str(chat_id),
-                "bot_token": bot_token,
-                "language": "amharic",
-            }, on_conflict="chat_id,bot_token").execute()))
-
-        ui_theme = store.get("ui_theme", "executive")
-        theme_intros = {
-            "energetic": "🚀 በደስታ ተቀብለናል! ዛሬ ምን እንድንሰራሎት ይፈልጋሉ?",
-            "friendly": "👋 ሰላም! እንኳን ደህና መጡ። በምን እንተባበር?",
-            "executive": "💼 እንኳን ወደ ቪአይፒ የውሳኔ ማዕከል በደህና መጡ።",
-            "sales": "🎯 ምርጥ ምርጫዎችን እና ቅናሾችን ለማግኘት ዝግጁ ነን!",
-            "minimalist": "🎯 ሰላም! በምን ልረዳዎ እችላለሁ?",
-        }
-
-        registered_phone = store.get("business_phone") or store.get("owner_phone") or ""
-        phone_line = f"\n📞 የተመዘገበ የንግድ ስልክ: `{registered_phone}` (የ AI ምላሽ በቀጥታ ማግኘት ይችላሉ)" if registered_phone else ""
-
-        direct_welcome = (
-            f"{theme_intros.get(ui_theme, 'ሰላም!')} እንኳን ወደ **{store.get('store_name')}** በደህና መጡ!{phone_line}\n\n"
-            f"እቃዎቻችንን፣ ዋጋዎቻችንን ወይም አገልግሎቶቻችንን ከታች በመጻፍ ወይም በድምጽ (Voice Note) መጠየቅ ይችላሉ። ፎቶ ወይም ቪዲዮ ማየት ከፈለጉ መጠየቅ ይችላሉ!"
+                "text": "⚠️ የዚህ መደብር የአገልግሎት ጊዜ አልቋል። እባክዎ የመደብሩን ባለቤት ያነጋግሩ።",
+            },
         )
-        if http_client:
-            await http_client.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
-                "chat_id": chat_id,
-                "text": direct_welcome,
-                "parse_mode": "Markdown",
-            })
         return {"ok": True}
 
-    customer_lang = "amharic"
-    history_messages = []
-    available_tags = []
-    if supabase:
-        try:
-            lang_res, hist_res, media_res = await asyncio.gather(
-                asyncio.to_thread(lambda: supabase.table("customer_languages").select("language").eq("chat_id", str(chat_id)).eq("bot_token", bot_token).execute()),
-                asyncio.to_thread(lambda: supabase.table("chat_history").select("role, content").eq("chat_id", str(chat_id)).eq("bot_token", bot_token).order("created_at", desc=True).limit(6).execute()),
-                asyncio.to_thread(lambda: supabase.table("property_media").select("item_tag, caption").eq("bot_token", bot_token).execute()),
-            )
-            if lang_res.data:
-                customer_lang = lang_res.data[0]["language"]
-            if hist_res.data:
-                history_messages = list(reversed(hist_res.data))
-            if media_res.data:
-                available_tags = list({f"{m['item_tag']} ({m.get('caption', '')})" for m in media_res.data})
-        except Exception:
-            pass
-
-    payload = {
-        "chat_id": chat_id,
-        "user_text": user_text,
-        "bot_token": bot_token,
-        "visitor_name": visitor_name,
-        "store_name": store.get("store_name", "Our Business"),
-        "inventory_data": store.get("inventory_data", ""),
-        "owner_telegram_id": store.get("owner_telegram_id"),
-        "customer_lang": customer_lang,
-        "ui_theme": store.get("ui_theme", "executive"),
-        "history_messages": history_messages,
-        "available_tags": available_tags,
-        "plan_tier": store.get("plan_tier", 1),
-        "business_phone": store.get("business_phone") or store.get("owner_phone") or "",
-    }
-
-    return await store_chat_webhook(payload)
-
-
-# -------------------------------------------------------------------
-# One-by-One AI Conversation Structuring & Supabase Sync
-# -------------------------------------------------------------------
-async def analyze_and_upsert_lead(
-    bot_token: str,
-    chat_id: str,
-    visitor_name: str,
-    user_text: str,
-    history_messages: list,
-    inventory_data: str,
-):
-    if not supabase or not _has_any_llm_key():
-        return
-
-    convo_text = "\n".join([f"{m['role']}: {m['content']}" for m in history_messages[-5:]])
-    convo_text += f"\nuser: {user_text}"
-
-    analysis_prompt = f"""
-    Analyze this customer conversation one-by-one for a business store and extract structured lead intelligence.
-    Store Catalog Reference: {inventory_data[:1200]}
-
-    Conversation:
-    {convo_text}
-
-    Return strictly valid JSON with these exact keys:
-    {{
-        "customer_name": "extracted real name or '{visitor_name}'",
-        "phone_number": "extracted Ethiopian or international phone (+251..., +1..., or 09.../07...) or null",
-        "requested_items": "concise summary of specific products/services they want",
-        "estimated_budget": 0,
-        "intent_level": "high" or "medium" or "low",
-        "is_high_payer": true or false (true if asking about bulk orders, high-ticket/premium items, or showing readiness to pay substantial amounts),
-        "action_summary": "1-sentence Amharic summary of the customer's exact need and next step"
-    }}
-    """
+    if owner_id:
+        await deduct_credit(owner_id)
 
     try:
-        raw_lead_json = await generate_ai_text(
-            prompt=analysis_prompt,
-            temperature=0.1,
-            max_output_tokens=400,
-            json_mode=True,
-        )
-        structured_data = json.loads(raw_lead_json)
-
-        phone = structured_data.get("phone_number")
-        if not phone:
-            phone_match = re.search(r"(\+\d{7,15}|\+251[79]\d{8}|0[79]\d{8})", user_text.replace(" ", ""))
-            phone = phone_match.group(0) if phone_match else None
-
-        extracted_name = str(structured_data.get("customer_name") or "").strip()
-        if not extracted_name or extracted_name.lower() in ["anonymous", "unknown", "none", "null", "user"]:
-            final_visitor_name = visitor_name
-        else:
-            final_visitor_name = extracted_name
-
-        lead_payload = {
-            "bot_token": bot_token,
-            "visitor_telegram_id": str(chat_id),
-            "visitor_name": final_visitor_name,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        if phone:
-            lead_payload["phone_number"] = phone
-
         await asyncio.to_thread(
-            lambda: supabase.table("leads").upsert(
-                lead_payload, on_conflict="bot_token,visitor_telegram_id"
-            ).execute()
+            lambda: supabase.table("tenant_visitors").upsert({
+                "bot_token": bot_token,
+                "chat_id": str(chat_id),
+                "last_seen": datetime.now(timezone.utc).isoformat(),
+            }, on_conflict="bot_token,chat_id").execute()
         )
-    except Exception as e:
-        logger.error(f"AI Lead Structuring Error: {e}")
+    except Exception as vis_err:
+        logger.debug(f"Tenant visitor upsert skipped: {vis_err}")
 
+    user_query_text = (message.get("text") or message.get("caption") or "").strip()
+    if not user_query_text and message.get("voice") and http_client:
+        voice_fid = message["voice"].get("file_id")
+        if voice_fid:
+            user_query_text = await transcribe_telegram_voice(bot_token, voice_fid)
 
-@app.post("/api/store-chat")
-async def store_chat_webhook(payload: dict):
-    chat_id = payload.get("chat_id")
-    user_text = payload.get("user_text", "")
-    bot_token = payload.get("bot_token")
-    visitor_name = payload.get("visitor_name", "Anonymous")
-    store_name = payload.get("store_name", "Our Business")
-    inventory_data = payload.get("inventory_data", "")
-    owner_telegram_id = payload.get("owner_telegram_id")
-    customer_lang = payload.get("customer_lang", "amharic")
-    ui_theme = payload.get("ui_theme", "executive")
-    history_messages = payload.get("history_messages", [])
-    available_tags = payload.get("available_tags", [])
-    plan_tier = payload.get("plan_tier", 1)
-    registered_phone = payload.get("business_phone", "")
+    if not user_query_text:
+        user_query_text = "ሰላም! ስለ ምርቶችዎ መረጃ እፈልጋለሁ።"
 
-    if owner_telegram_id:
-        try:
-            owner_id_int = int(owner_telegram_id)
-            if not await verify_active_access(owner_id_int):
-                if http_client:
-                    await http_client.post(
-                        f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                        json={"chat_id": chat_id, "text": "⚠️ የቦቱ የፈተና ጊዜ አልቋል። እባክዎ የቦቱን ባለቤት ያነጋግሩ።"},
-                    )
-                return {"ok": True}
-            await deduct_credit(owner_id_int)
-        except Exception as e:
-            logger.error(f"Tenant credit deduction error: {e}")
+    phone_found_match = re.search(r"(?:\+251|0)[79]\d{8}", user_query_text.replace(" ", ""))
+    extracted_phone = phone_found_match.group(0) if phone_found_match else None
 
-    if http_client:
-        asyncio.create_task(http_client.post(
-            f"https://api.telegram.org/bot{bot_token}/sendChatAction",
-            json={"chat_id": chat_id, "action": "typing"},
-        ))
-
-    phone_matches = re.findall(r"(?:\+251[79]\d{8}|0[79]\d{8})", user_text.replace(" ", ""))
-    if phone_matches and registered_phone and normalize_phone_digits(phone_matches[0]) == normalize_phone_digits(registered_phone):
-        phone_ai_reply = await answer_registered_phone_with_ai(
-            raw_phone=phone_matches[0],
-            user_question=user_text,
-            store_record={
-                "store_name": store_name,
-                "business_phone": registered_phone,
-                "plan_tier": plan_tier,
-                "voice_ai_active": True,
-                "inventory_data": inventory_data,
-            },
-            customer_lang=customer_lang,
-            history_messages=history_messages,
+    history_rows = []
+    try:
+        hist_res = await asyncio.to_thread(
+            lambda: supabase.table("chat_history")
+            .select("role, content")
+            .eq("bot_token", bot_token)
+            .eq("chat_id", str(chat_id))
+            .order("created_at", desc=True)
+            .limit(6)
+            .execute()
         )
-        if http_client and phone_ai_reply:
-            await http_client.post(
-                f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                json={"chat_id": chat_id, "text": phone_ai_reply},
-            )
-        if supabase:
-            asyncio.create_task(
-                append_one_by_one_lead_conversation(
-                    bot_token=bot_token,
-                    visitor_id=str(chat_id),
-                    visitor_name=visitor_name,
-                    phone_number=phone_matches[0],
-                    user_turn=user_text,
-                    ai_turn=phone_ai_reply,
-                    is_foreign=False,
-                )
-            )
-        return {"ok": True}
+        history_rows = list(reversed(hist_res.data or []))
+    except Exception as hist_err:
+        logger.debug(f"Chat history fetch skipped: {hist_err}")
 
-    lang_instruction = {
-        "amharic": (
-            "Respond strictly in polished, fluent, natural, grammatically flawless, and spelling-accurate Ethiopian Amharic "
-            "(በጣም የተስተካከለ፣ ተፈጥሯዊ፣ ሰዋሰዋዊ ትክክለኛነት ያለው እና የፊደል ስህተት የሌለበት አማርኛ). "
-            "Never use broken spelling, English filler words, or meta-commentary about sales/hook techniques; persuade naturally through clarity, value, and warmth."
-        ),
-        "english": "Respond clearly, persuasively, and politely in fluent English.",
-        "oromo": "Respond clearly, persuasively, and politely in Afaan Oromo.",
-    }.get(customer_lang, "Respond strictly in polished, fluent, natural, and spelling-accurate Ethiopian Amharic.")
-
-    theme_instruction = {
-        "executive": "Be authoritative, structured, refined, and VIP-focused.",
-        "sales": "Focus strongly on product value, benefits, and closing interest.",
-        "friendly": "Be warm, welcoming, and approachable.",
-        "energetic": "Be enthusiastic, upbeat, and proactive.",
-        "minimalist": "Keep responses crisp, clean, and direct.",
-    }.get(ui_theme, "Be helpful and structured.")
-
-    media_instruction = ""
-    if available_tags:
-        media_instruction = (
-            f"\nAvailable media tags for this store: {', '.join(available_tags)}. "
-            "If the customer asks to see photos, pictures, videos, or media of an item matching a tag, include [SEND_MEDIA: exact_tag_name] in your reply."
-        )
-
-    phone_context = (
-        f"\nRegistered Store Phone Number: {registered_phone}"
-        if registered_phone else ""
-    )
-
-    foreign_tier4_context = (
-        "\nTier 4 Global Foreign Client Support Enabled: If a foreign or international client writes in English, French, Arabic, or any international language, respond fluently and warmly in their language while honoring the store catalog."
-        if int(plan_tier or 1) >= 4 else ""
-    )
-
-    system_prompt = f"""
-    You are the AI Sales & Support Concierge for '{store_name}' (Tier {plan_tier}).
-    {lang_instruction}
-    {theme_instruction}
-    Answer strictly based on the store catalog below. If an item is not listed, state that politely and offer alternatives from the catalog.
-    Politely invite the customer to share their phone number if they want follow-up or order assistance.
-    {phone_context}
-    {foreign_tier4_context}
-    {media_instruction}
+    tenant_system_prompt = f"""
+    You are the AI Sales & Customer Assistant for '{store_name}' (Tier {tier_num}).
+    Respond in clear, natural, helpful, grammatically accurate Ethiopian Amharic (unless the customer clearly writes in English).
+    Ground your answers strictly in this store's catalog below. Never invent prices or items not present in the catalog.
+    If the customer shares a phone number, thank them and confirm we have noted their contact details for follow-up.
 
     Store Catalog:
     {inventory_data}
     """
 
-    ai_reply_text = "ሰላም! ጥያቄዎን ተቀብለናል። በምን ልረዳዎ እችላለሁ?"
+    ai_reply = f"ሰላም! ወደ {store_name} እንኳን ደህና መጡ። በምን ልረዳዎ እችላለሁ?"
     if _has_any_llm_key():
         try:
-            raw_reply = await generate_ai_text(
-                prompt=user_text,
-                system_instruction=system_prompt,
-                history_messages=history_messages,
-                temperature=0.55,
-                max_output_tokens=700,
+            draft = await generate_ai_text(
+                prompt=user_query_text,
+                system_instruction=tenant_system_prompt,
+                history_messages=history_rows,
+                temperature=0.5,
+                max_output_tokens=650,
             )
-            ai_reply_text = await self_verify_and_polish_reply(
-                draft_reply=raw_reply,
-                user_question=user_text,
+            ai_reply = await self_verify_and_polish_reply(
+                draft_reply=draft,
+                user_question=user_query_text,
                 store_name=store_name,
                 inventory_data=inventory_data,
-                customer_lang=customer_lang,
+                customer_lang="amharic",
             )
         except Exception as e:
-            logger.error(f"Store chat AI error: {e}")
+            logger.error(f"Tenant AI reply error: {e}")
 
-    media_matches = re.findall(r"\[SEND_MEDIA:\s*([a-zA-Z0-9_\-]+)\]", ai_reply_text)
-    clean_ai_reply = re.sub(r"\[SEND_MEDIA:\s*[a-zA-Z0-9_\-]+\]", "", ai_reply_text).strip()
+    try:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await asyncio.to_thread(
+            lambda: supabase.table("chat_history").insert([
+                {"bot_token": bot_token, "chat_id": str(chat_id), "role": "user", "content": user_query_text, "created_at": now_iso},
+                {"bot_token": bot_token, "chat_id": str(chat_id), "role": "assistant", "content": ai_reply, "created_at": now_iso},
+            ]).execute()
+        )
+    except Exception as ch_err:
+        logger.debug(f"Chat history insert skipped: {ch_err}")
 
-    if http_client and clean_ai_reply:
+    await append_one_by_one_lead_conversation(
+        bot_token=bot_token,
+        visitor_id=visitor_id,
+        visitor_name=visitor_name,
+        phone_number=extracted_phone,
+        user_turn=user_query_text,
+        ai_turn=ai_reply,
+        is_foreign=is_foreign_phone_or_client(raw_phone=extracted_phone or "", raw_text=user_query_text),
+    )
+
+    if http_client:
         await http_client.post(
             f"https://api.telegram.org/bot{bot_token}/sendMessage",
             json={
                 "chat_id": chat_id,
-                "text": clean_ai_reply,
+                "text": ai_reply,
+                "parse_mode": "Markdown",
             },
         )
 
-    tier_info = TIER_CONFIG.get(plan_tier, TIER_CONFIG[1])
-    if media_matches and supabase and http_client:
-        for tag_name in media_matches[:3]:
-            try:
-                m_res = await asyncio.to_thread(
-                    lambda tg=tag_name.lower(): supabase.table("property_media").select("*").eq("bot_token", bot_token).eq("item_tag", tg).execute()
-                )
-                for m_row in (m_res.data or [])[:2]:
-                    m_type = m_row.get("media_type", "photo")
-                    f_id = m_row.get("file_id", "")
-                    cap = m_row.get("caption", "")
-                    if not f_id:
-                        continue
-                    if m_type == "video" and not tier_info.get("allows_videos", False):
-                        await http_client.post(
-                            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                            json={"chat_id": chat_id, "text": "ℹ️ የቪዲዮ ስትሪሚንግ በ Tier 3 እና ከዚያ በላይ ብቻ ይገኛል።"},
-                        )
-                        continue
-                    endpoint = "sendVideo" if m_type == "video" else "sendPhoto"
-                    field_key = "video" if m_type == "video" else "photo"
-                    await http_client.post(
-                        f"https://api.telegram.org/bot{bot_token}/{endpoint}",
-                        json={"chat_id": chat_id, field_key: f_id, "caption": cap},
-                    )
-            except Exception as m_err:
-                logger.error(f"Media delivery error: {m_err}")
-
-    if supabase:
-        async def _save_chat_history_and_lead():
-            try:
-                now_user = datetime.now(timezone.utc)
-                now_assistant = now_user + timedelta(milliseconds=500)
-                await asyncio.to_thread(lambda: supabase.table("chat_history").insert([
-                    {"chat_id": str(chat_id), "bot_token": bot_token, "role": "user", "content": user_text, "created_at": now_user.isoformat()},
-                    {"chat_id": str(chat_id), "bot_token": bot_token, "role": "assistant", "content": clean_ai_reply, "created_at": now_assistant.isoformat()}
-                ]).execute())
-
-                phone_match = re.search(r"(\+\d{7,15}|\+251[79]\d{8}|0[79]\d{8})", user_text.replace(" ", ""))
-                detected_phone = phone_match.group(0) if phone_match else None
-                foreign_flag = int(plan_tier or 1) >= 4 and is_foreign_phone_or_client(
-                    raw_phone=detected_phone or "",
-                    language=customer_lang or "",
-                    raw_text=user_text,
-                )
-                await append_one_by_one_lead_conversation(
-                    bot_token=bot_token,
-                    visitor_id=str(chat_id),
-                    visitor_name=visitor_name,
-                    phone_number=detected_phone,
-                    user_turn=user_text,
-                    ai_turn=clean_ai_reply,
-                    is_foreign=foreign_flag,
-                )
-            except Exception as e:
-                logger.error(f"Chat history & one-by-one lead insert error: {e}")
-
-        asyncio.create_task(_save_chat_history_and_lead())
-
     return {"ok": True}
+
+
+# -------------------------------------------------------------------
+# Application Lifecycle (Startup & Shutdown)
+# -------------------------------------------------------------------
+@app.on_event("startup")
+async def on_startup():
+    global http_client
+    http_client = httpx.AsyncClient(timeout=25.0)
+    if telegram_app:
+        await telegram_app.initialize()
+        await telegram_app.start()
+        if RENDER_EXTERNAL_URL and TELEGRAM_BOT_TOKEN:
+            wh_url = f"{RENDER_EXTERNAL_URL}/webhook"
+            try:
+                await http_client.post(
+                    f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook",
+                    json={"url": wh_url, "secret_token": TELEGRAM_WEBHOOK_SECRET or None},
+                )
+                logger.info(f"✅ Master Telegram webhook registered at {wh_url}")
+            except Exception as e:
+                logger.error(f"Master webhook registration error: {e}")
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    global http_client
+    if telegram_app:
+        await telegram_app.stop()
+        await telegram_app.shutdown()
+    if http_client:
+        await http_client.aclose()
+        http_client = None
