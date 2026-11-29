@@ -65,7 +65,12 @@ ADDIS_API_KEY = (
 ADDIS_BASE_URL = os.getenv("ADDIS_BASE_URL", "https://api.addisassistant.com").strip().rstrip("/")
 ADDIS_AMHARIC_VOICE_ID = os.getenv("ADDIS_AMHARIC_VOICE_ID", "am-hamen").strip()
 ADDIS_STT_BACKEND = os.getenv("ADDIS_STT_BACKEND", "turbo").strip().lower()
-NETLIFY_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+TELEGRAM_WEBHOOK_SECRET = (
+    os.getenv("TELEGRAM_WEBHOOK_SECRET")
+    or os.getenv("NETLIFY_WEBHOOK_SECRET")
+    or ""
+).strip()
+NETLIFY_WEBHOOK_SECRET = TELEGRAM_WEBHOOK_SECRET
 NETLIFY_DASHBOARD_URL = os.getenv("NETLIFY_DASHBOARD_URL", "https://admin-nexa-bot.netlify.app").strip()
 NETLIFY_PROJECT_ID = os.getenv("NETLIFY_PROJECT_ID", "1661bfe9-a578-413d-b746-6376b245cfa0").strip()
 NEXA_CALL_BASE_URL = os.getenv("NEXA_CALL_BASE_URL", "https://nexa-ai-voicecall.netlify.app").strip().rstrip("/")
@@ -4797,14 +4802,86 @@ async def handle_master_message(update: Update, context: ContextTypes.DEFAULT_TY
             await update.effective_message.reply_text(ai_phone_answer, parse_mode="Markdown")
             return
 
-    system_prompt = (
-        "You are Nexa AI Master Assistant and Business Advisor. Analyze user intent from Amharic/English message. "
-        "The user might be asking about any business, legal compliance, strategy, or might have registered a bot earlier and forgotten what to do. "
-        "If they ask about business growth, making money, pricing, profit, legal/licensing/tax business practices, or business strategy, classify as 'advice'. "
-        "Otherwise guide them clearly on what to click or type (e.g. /advice, /mybots, /leads, /summary, /support, /register, /upgrade, /partner, /setphone). "
-        "CRITICAL AMHARIC RULE: All Amharic responses ('reply') MUST be written in highly polished, professional, eloquent, natural, grammatically flawless, and spelling-accurate Ethiopian Amharic. Do not use English filler or awkward phrasing. "
-        "Classify into: 'advice', 'mybots', 'leads', 'summary', 'weekly', 'support', 'register', 'upgrade', 'partner', 'setphone', 'general'. "
-        'Return strictly valid JSON: {"intent": "category", "reply": "helpful, professional response in grammatically flawless, natural Amharic guiding them precisely what to do or click"}'
+    # 6. Full AI Text Answering & Universal Nexa Guidance Engine
+    user_id_str = str(update.effective_user.id)
+    user_store_context = ""
+    if supabase:
+        try:
+            u_stores = await asyncio.to_thread(
+                lambda: supabase.table("stores")
+                .select("store_name, plan_tier, business_phone, owner_phone, voice_ai_active")
+                .eq("owner_telegram_id", user_id_str)
+                .execute()
+            )
+            if u_stores.data:
+                lines = []
+                for st in u_stores.data[:5]:
+                    ph = st.get("business_phone") or st.get("owner_phone") or "Not set"
+                    lines.append(
+                        f"- {st.get('store_name', 'Store')} (Tier {st.get('plan_tier', 1)}, Phone: {ph}, Voice: {st.get('voice_ai_active', True)})"
+                    )
+                user_store_context = "User's Registered Nexa Bots:\n" + "\n".join(lines)
+        except Exception as st_err:
+            logger.debug(f"User store context lookup skipped: {st_err}")
+
+    master_ai_prompt = f"""
+    You are Nexa AI — the intelligent Master Assistant, Business Mentor, and Platform Guide for the Nexa AI Commerce Platform.
+    Your job is to answer ANY text question the user asks (business strategy, marketing, pricing, sales, legal/licensing/tax guidance, product ideas, technology, or general questions) AND guide them clearly on how to use every Nexa bot feature and command whenever helpful.
+
+    Nexa Bot Commands & Capabilities You Know Completely:
+    - /start : Main menu, subscription/trial status, and quick buttons.
+    - /advice : Interactive Business & Strategy Chat Advisor (any sector, pricing, growth, legal compliance, capital).
+    - /register : Step-by-step wizard (6 steps + phone) to create & connect a new AI sales/support bot with a @BotFather token.
+    - /mybots : View registered bots, plan tiers, phone numbers, voice status, and Tier 4 exclusive call links.
+    - /leads : View customer leads, phone numbers, timestamps, and one-by-one conversation logs.
+    - /summary & /weekly_summary : View visitor counts, subscriptions, and weekly performance summaries.
+    - /update : Update a store's catalog/inventory text directly (`/update <new catalog>`).
+    - /setphone : Register or update a business phone number (`09...` or `07...`).
+    - /stopvoice & /startvoice : Pause or resume Tier 4 AI Voice Concierge.
+    - /upgrade or /pay : Upgrade plan across Tier 1 (1,000 ETB), Tier 2 (2,500 ETB), Tier 3 (5,000 ETB), and Tier 4 Foreign Client English Voice Concierge (7,000 ETB), then upload Telebirr receipt screenshot for AI-OCR or manual review.
+    - /partner : Join the 25% (1/4) referral commission affiliate program and get your referral link.
+    - /support : Open a support ticket directly to the Nexa team.
+    - /audit : Run self-healing webhook & store configuration diagnostic.
+
+    {user_store_context}
+
+    Response Rules:
+    - Write in clear, natural, helpful, grammatically accurate Ethiopian Amharic (or match the user's language if they write in clear English).
+    - First directly and thoughtfully answer what the user asked using AI reasoning.
+    - Then provide clear, practical guidance on the exact Nexa commands or next steps that help them achieve their goal.
+    - Never use awkward machine-translated words, English filler in Amharic replies, or meta-commentary about AI techniques.
+    """
+
+    await update.effective_message.reply_chat_action("typing")
+    ai_answer = "ሰላም! ጥያቄዎን ተቀብያለሁ — ስለ ንግድ፣ ስትራቴጂ፣ ህጋዊ አሰራር ወይም ስለ ቦት አጠቃቀም በቀጥታ መጠየቅ ይችላሉ። ለመጀመር /advice ወይም /register ይጠቀሙ።"
+    if _has_any_llm_key():
+        try:
+            raw_ai_answer = await generate_ai_text(
+                prompt=user_text.strip(),
+                system_instruction=master_ai_prompt,
+                temperature=0.6,
+                max_output_tokens=900,
+            )
+            ai_answer = await self_verify_and_polish_reply(
+                draft_reply=raw_ai_answer,
+                user_question=user_text.strip(),
+                store_name="Nexa AI Master Bot",
+                inventory_data=master_ai_prompt[:1500],
+                customer_lang="amharic",
+            )
+        except Exception as master_ai_err:
+            logger.error(f"Master AI text answer error: {master_ai_err}")
+
+    guide_keyboard = [
+        [InlineKeyboardButton("⚡ የንግድ ቻት አማካሪ (/advice)", callback_data="business_advice_menu"),
+         InlineKeyboardButton("🤖 ቦት ፍጠር (/register)", callback_data="start_register")],
+        [InlineKeyboardButton("📱 ቦቶቼን አሳይ (/mybots)", callback_data="view_my_bots"),
+         InlineKeyboardButton("🚀 ዕቅድ አሻሽል (/pay)", callback_data="buy_pro")],
+    ]
+    await update.effective_message.reply_text(
+        ai_answer,
+        reply_markup=InlineKeyboardMarkup(guide_keyboard),
+        parse_mode="Markdown",
     )
     intent_result = {"intent": "general", "reply": "ሰላም! የንግድ እና የስትራቴጂ ቻት አማካሪ ለማግኘት /advice፣ ቦቶቻችሁን ለማስተዳደር /mybots፣ ወይም አዲስ ቦት ለመፍጠር /register የሚለውን ይጫኑ።"}
     if _has_any_llm_key():
