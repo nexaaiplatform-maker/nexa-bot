@@ -42,9 +42,9 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 # Primary AI Engine: Gemini (with automatic Groq fallback on quota/rate-limit or failure)
 GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 GEMINI_BASE_URL = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").strip().rstrip("/")
-GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash").strip()
-GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-2.5-flash").strip()
-GEMINI_AUDIO_MODEL = os.getenv("GEMINI_AUDIO_MODEL", "gemini-2.5-flash").strip()
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.1-flash-lite").strip()
+GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-3.8-flash").strip()
+GEMINI_AUDIO_MODEL = os.getenv("GEMINI_AUDIO_MODEL", "gemini-3.8-flash").strip()
 
 # Secondary / Fallback AI Engine: Groq
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
@@ -55,16 +55,6 @@ GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b
 
 ADMIN_TELEGRAM_ID = os.getenv("ADMIN_TELEGRAM_ID", "").strip()
 
-# Addis AI Speech & Language Configuration (Loaded securely from Render Env Vars)
-ADDIS_API_KEY = (
-    os.getenv("ADDIS_API_KEY")
-    or os.getenv("ADDIS_AI_API_KEY")
-    or os.getenv("ADDISASSISTANT_API_KEY")
-    or ""
-).strip()
-ADDIS_BASE_URL = os.getenv("ADDIS_BASE_URL", "https://api.addisassistant.com").strip().rstrip("/")
-ADDIS_AMHARIC_VOICE_ID = os.getenv("ADDIS_AMHARIC_VOICE_ID", "am-hamen").strip()
-ADDIS_STT_BACKEND = os.getenv("ADDIS_STT_BACKEND", "turbo").strip().lower()
 TELEGRAM_WEBHOOK_SECRET = (
     os.getenv("TELEGRAM_WEBHOOK_SECRET")
     or os.getenv("NETLIFY_WEBHOOK_SECRET")
@@ -342,11 +332,6 @@ else:
 if not GROQ_API_KEY:
     logger.warning("⚠️ GROQ_API_KEY is missing! Groq fallback features will not work.")
 
-if ADDIS_API_KEY:
-    logger.info("✅ Addis AI Speech & Language key detected.")
-else:
-    logger.info("ℹ️ ADDIS_API_KEY not set; using Gemini + Groq Whisper STT fallback until configured on Render.")
-
 # Master Telegram Bot Application & Shared HTTP Client
 telegram_app: Application | None = (
     Application.builder().token(TELEGRAM_BOT_TOKEN).read_timeout(15).write_timeout(15).build()
@@ -464,227 +449,31 @@ async def generate_gemini_text(
             await client.aclose()
 
 
-def _addis_headers() -> dict:
-    """Builds x-api-key headers for Addis AI requests."""
-    if not ADDIS_API_KEY:
-        raise RuntimeError("ADDIS_API_KEY is not configured")
-    return {
-        "x-api-key": ADDIS_API_KEY,
-    }
-
-
-def _map_addis_lang_code(lang: str) -> str:
-    """Maps Nexa language names to Addis AI ISO codes (am, om, ti, en, fr, sw, ha, sid, wal)."""
-    norm = (lang or "amharic").strip().lower()
-    if norm in ("am", "amharic", "am-et"):
-        return "am"
-    if norm in ("om", "oromo", "afaan oromo", "om-et"):
-        return "om"
-    if norm in ("ti", "tigrinya", "ti-et"):
-        return "ti"
-    if norm in ("en", "english", "en-us", "en-gb"):
-        return "en"
-    if norm in ("fr", "french"):
-        return "fr"
-    if norm in ("sw", "swahili"):
-        return "sw"
-    if norm in ("ha", "hausa"):
-        return "ha"
-    if norm in ("sid", "sidama"):
-        return "sid"
-    if norm in ("wal", "wolaytta"):
-        return "wal"
-    return "am"
-
-
-class AddisTTSRequest(BaseModel):
+class VoiceTTSRequest(BaseModel):
     text: str
-    language: str = "amharic"
+    language: str = "english"
     voice_id: str | None = None
     output_format: str = "mp3_44100"
-
-
-async def synthesize_addis_speech_bytes(
-    text: str,
-    language: str = "amharic",
-    voice_id: str | None = None,
-    output_format: str = "mp3_44100",
-) -> tuple[bytes, str]:
-    """Synthesizes speech via Addis AI Voices 2 (/api/v1/voice/generations)."""
-    clean_text = (text or "").strip()
-    if not clean_text or not ADDIS_API_KEY:
-        return b"", "audio/mpeg"
-
-    lang_code = _map_addis_lang_code(language)
-    chosen_voice = voice_id or (ADDIS_AMHARIC_VOICE_ID if lang_code == "am" else None)
-
-    payload: dict = {
-        "text": clean_text,
-        "language": lang_code,
-        "output_format": output_format,
-    }
-    if chosen_voice:
-        payload["voice_id"] = chosen_voice
-
-    client = http_client
-    owns_client = False
-    if client is None:
-        client = httpx.AsyncClient(timeout=30.0)
-        owns_client = True
-
-    try:
-        resp = await client.post(
-            f"{ADDIS_BASE_URL}/api/v1/voice/generations",
-            headers={**_addis_headers(), "Content-Type": "application/json"},
-            json=payload,
-        )
-        resp.raise_for_status()
-
-        content_type = resp.headers.get("content-type", "")
-        if content_type.startswith("audio/"):
-            return bytes(resp.content), content_type.split(";")[0]
-
-        data = resp.json()
-        data_obj = data.get("data") if isinstance(data.get("data"), dict) else {}
-        audio_b64 = (
-            data.get("audio_base64")
-            or data.get("audio")
-            or data_obj.get("audio_base64")
-            or data_obj.get("audio")
-        )
-        if audio_b64:
-            media_type = "audio/wav" if "wav" in output_format else "audio/mpeg"
-            return base64.b64decode(audio_b64), media_type
-
-        audio_url = (
-            data.get("audio_url")
-            or data.get("url")
-            or data_obj.get("audio_url")
-        )
-        if audio_url:
-            dl = await client.get(audio_url)
-            dl.raise_for_status()
-            dl_type = dl.headers.get("content-type", "audio/mpeg").split(";")[0]
-            return bytes(dl.content), dl_type
-
-        return b"", "audio/mpeg"
-    except Exception as e:
-        logger.error(f"Addis TTS generation error: {e}")
-        return b"", "audio/mpeg"
-    finally:
-        if owns_client:
-            await client.aclose()
-
-
-async def transcribe_audio_addis_stt(
-    audio_bytes: bytes,
-    filename: str = "audio.webm",
-    mime_type: str = "audio/webm",
-    language: str = "amharic",
-) -> str:
-    """Transcribes audio bytes using Addis Scribe (/api/v1/scribe/transcribe)."""
-    if not ADDIS_API_KEY or not audio_bytes:
-        return ""
-
-    lang_code = _map_addis_lang_code(language)
-    backend_mode = ADDIS_STT_BACKEND if ADDIS_STT_BACKEND in ("turbo", "standard") else "turbo"
-    client = http_client
-    owns_client = False
-    if client is None:
-        client = httpx.AsyncClient(timeout=30.0)
-        owns_client = True
-
-    try:
-        resp = await client.post(
-            f"{ADDIS_BASE_URL}/api/v1/scribe/transcribe",
-            params={"backend": backend_mode, "language": lang_code},
-            headers=_addis_headers(),
-            files={"audio": (filename, audio_bytes, mime_type)},
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        data_obj = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        transcript = (
-            data_obj.get("text")
-            or data_obj.get("transcription")
-            or payload.get("text")
-            or payload.get("transcription")
-            or ""
-        )
-        return str(transcript).strip()
-    except Exception as e:
-        logger.error(f"Addis STT transcription error: {e}")
-        return ""
-    finally:
-        if owns_client:
-            await client.aclose()
-
-
-@app.post("/api/tts")
-async def api_text_to_speech(req: AddisTTSRequest):
-    """Generates natural Amharic/Oromo speech audio via Addis AI for web call playback."""
-    if not ADDIS_API_KEY:
-        raise HTTPException(status_code=503, detail="ADDIS_API_KEY is not configured on Render")
-
-    audio_bytes, media_type = await synthesize_addis_speech_bytes(
-        text=req.text,
-        language=req.language,
-        voice_id=req.voice_id,
-        output_format=req.output_format,
-    )
-    if not audio_bytes:
-        raise HTTPException(status_code=502, detail="Failed to synthesize speech via Addis AI")
-
-    return Response(content=audio_bytes, media_type=media_type)
 
 
 @app.post("/api/stt")
 async def api_speech_to_text(
     audio: UploadFile = File(...),
-    language: str = Form("amharic"),
+    language: str = Form("english"),
 ):
-    """Transcribes browser microphone audio via Addis Scribe with Gemini + Groq Whisper fallback."""
+    """Transcribes browser microphone audio via Gemini primary multimodal with Groq Whisper fallback."""
     audio_bytes = await audio.read()
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Empty audio upload")
 
     filename = audio.filename or "recording.webm"
     mime_type = audio.content_type or "audio/webm"
-    lang_norm = (language or "amharic").strip().lower()
+    lang_norm = (language or "english").strip().lower()
 
     transcript = ""
     provider = "none"
 
-    if ADDIS_API_KEY and lang_norm in (
-        "amharic",
-        "am",
-        "oromo",
-        "om",
-        "tigrinya",
-        "ti",
-        "english",
-        "en",
-        "french",
-        "fr",
-        "swahili",
-        "sw",
-        "hausa",
-        "ha",
-        "sidama",
-        "sid",
-        "wolaytta",
-        "wal",
-    ):
-        transcript = await transcribe_audio_addis_stt(
-            audio_bytes=audio_bytes,
-            filename=filename,
-            mime_type=mime_type,
-            language=lang_norm,
-        )
-        if transcript:
-            provider = "addis"
-
-    if not transcript and _has_any_llm_key():
+    if _has_any_llm_key():
         transcript, llm_provider = await transcribe_audio_gemini_with_groq_fallback(
             audio_bytes=audio_bytes,
             filename=filename,
@@ -1312,7 +1101,6 @@ async def public_store_lookup(
             "business_phone": bus_phone,
             "plan_tier": tier_num,
             "voice_ai_active": True,
-            "addis_voice_ready": bool(ADDIS_API_KEY),
             "call_url": build_merchant_exclusive_call_url(
                 phone=bus_phone,
                 bot_token=resolved_bot_token,
@@ -1331,12 +1119,10 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     store_id_param = str(body.get("store_id") or "").strip()
     call_session_token = str(body.get("call_session_token") or x_call_session or "").strip()
     spoken_text = str(body.get("spoken_text") or body.get("message") or "").strip()
-    lang = str(body.get("language") or "english").strip().lower()
     caller_name_input = str(body.get("caller_name") or body.get("visitor_name") or "").strip()
     caller_phone_input = str(body.get("caller_phone") or body.get("phone_number") or "").strip()
     random_log_id = str(body.get("call_log_id") or "").strip()
     history_messages = body.get("history") or []
-    include_tts = bool(body.get("include_tts", False))
 
     store = await resolve_single_merchant(
         phone=phone,
@@ -1358,7 +1144,6 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
     inventory_data = str(store.get("inventory_data") or "")
     merchant_phone = str(store.get("business_phone") or store.get("owner_phone") or phone)
 
-    lang = "english"
     foreign_client = True
 
     system_prompt = f"""
@@ -1407,18 +1192,6 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
             )
         )
 
-    audio_base64 = None
-    audio_mime = None
-    if include_tts and ADDIS_API_KEY and lang in ("amharic", "oromo"):
-        tts_bytes, media_type = await synthesize_addis_speech_bytes(
-            text=reply_text,
-            language=lang,
-            output_format="mp3_44100",
-        )
-        if tts_bytes:
-            audio_base64 = base64.b64encode(tts_bytes).decode("utf-8")
-            audio_mime = media_type
-
     return {
         "status": "success",
         "store_name": store_name,
@@ -1426,8 +1199,8 @@ async def web_voice_call_turn(request: Request, x_call_session: str | None = Hea
         "ai_reply_text": reply_text,
         "extracted_phone": final_phone or None,
         "extracted_name": caller_name_input or None,
-        "audio_base64": audio_base64,
-        "audio_mime": audio_mime,
+        "audio_base64": None,
+        "audio_mime": None,
     }
 
 
@@ -1507,7 +1280,7 @@ async def answer_registered_phone_with_ai(
 
 
 # -------------------------------------------------------------------
-# Live Call Session, STT & TTS Helpers for Tier 4 Phone AI
+# Live Call Session & STT Helpers for Tier 4 Phone AI
 # -------------------------------------------------------------------
 class CallSession:
     def __init__(self, stream_sid: str = "", store: dict | None = None, language: str = "amharic"):
@@ -1599,16 +1372,6 @@ async def generate_live_call_reply(session: CallSession, spoken_text: str) -> st
         return "ይቅርታ፣ አሁን መልስ ማዘጋጀት አልተቻለም። እባክዎ እንደገና ይሞክሩ።"
 
 
-async def synthesize_call_speech_bytes(reply_text: str, language: str = "amharic") -> bytes:
-    """Synthesizes Amharic/Oromo telephony audio bytes via Addis AI Voices 2."""
-    audio_bytes, _ = await synthesize_addis_speech_bytes(
-        text=reply_text,
-        language=language,
-        output_format="wav_44100",
-    )
-    return audio_bytes
-
-
 def _build_incoming_call_xml(stream_url: str, greeting_text: str) -> str:
     safe_greeting = safe_escape_html(greeting_text)
     safe_stream_url = safe_escape_html(stream_url)
@@ -1686,7 +1449,7 @@ async def ai_voice_call_incoming(bot_token: str, request: Request):
 
 @app.websocket("/api/voice-call-stream/{bot_token}")
 async def ai_voice_call_stream(websocket: WebSocket, bot_token: str):
-    """Handles live media stream chunks from telephony providers, runs Addis/Groq STT + LLM, and streams Addis TTS audio back."""
+    """Handles live media stream chunks from telephony providers and runs Gemini/Groq STT + LLM."""
     await websocket.accept()
     store, err_reason = await _get_voice_enabled_store(bot_token)
     if not store:
@@ -1722,24 +1485,14 @@ async def ai_voice_call_stream(websocket: WebSocket, bot_token: str):
                     try:
                         combined_audio = b"".join(session.audio_chunks)
                         session.audio_chunks.clear()
-                        spoken_text = ""
-                        if ADDIS_API_KEY and session.language in ("amharic", "oromo"):
-                            spoken_text = await transcribe_audio_addis_stt(
-                                audio_bytes=combined_audio,
-                                filename="call_audio.wav",
-                                mime_type="audio/wav",
-                                language=session.language,
-                            )
-                        if not spoken_text:
-                            spoken_text, _ = await transcribe_audio_gemini_with_groq_fallback(
-                                combined_audio,
-                                filename="call_audio.wav",
-                                mime_type="audio/wav",
-                                language=session.language,
-                            )
+                        spoken_text, _ = await transcribe_audio_gemini_with_groq_fallback(
+                            combined_audio,
+                            filename="call_audio.wav",
+                            mime_type="audio/wav",
+                            language=session.language,
+                        )
                         if spoken_text:
                             reply_text = await generate_live_call_reply(session, spoken_text)
-                            tts_bytes = await synthesize_call_speech_bytes(reply_text, language=session.language)
                             await _log_phone_call_lead(bot_token, session.caller_phone, f"{spoken_text} -> {reply_text}")
                             out_payload = {
                                 "event": "ai_reply",
@@ -1747,8 +1500,6 @@ async def ai_voice_call_stream(websocket: WebSocket, bot_token: str):
                                 "transcript": spoken_text,
                                 "reply_text": reply_text,
                             }
-                            if tts_bytes:
-                                out_payload["audio_base64"] = base64.b64encode(tts_bytes).decode("utf-8")
                             await websocket.send_json(out_payload)
                     finally:
                         session.busy = False
@@ -1761,10 +1512,10 @@ async def ai_voice_call_stream(websocket: WebSocket, bot_token: str):
 
 
 # -------------------------------------------------------------------
-# Telegram Voice Transcription via Addis Scribe + Gemini + Groq Whisper Fallback
+# Telegram Voice Transcription via Gemini + Groq Whisper Fallback
 # -------------------------------------------------------------------
 async def transcribe_telegram_voice(bot_token: str, voice_file_id: str) -> str:
-    if not http_client or (not ADDIS_API_KEY and not _has_any_llm_key()):
+    if not http_client or not _has_any_llm_key():
         return ""
     try:
         file_resp = await http_client.get(f"https://api.telegram.org/bot{bot_token}/getFile?file_id={voice_file_id}")
@@ -1775,25 +1526,13 @@ async def transcribe_telegram_voice(bot_token: str, voice_file_id: str) -> str:
         audio_bytes_resp = await http_client.get(f"https://api.telegram.org/file/bot{bot_token}/{file_path}")
         audio_data = bytes(audio_bytes_resp.content)
 
-        if ADDIS_API_KEY:
-            addis_text = await transcribe_audio_addis_stt(
-                audio_bytes=audio_data,
-                filename="voice.ogg",
-                mime_type="audio/ogg",
-                language="amharic",
-            )
-            if addis_text:
-                return addis_text
-
-        if _has_any_llm_key():
-            llm_transcript, _ = await transcribe_audio_gemini_with_groq_fallback(
-                audio_bytes=audio_data,
-                filename="voice.ogg",
-                mime_type="audio/ogg",
-                language="amharic",
-            )
-            return llm_transcript
-        return ""
+        llm_transcript, _ = await transcribe_audio_gemini_with_groq_fallback(
+            audio_bytes=audio_data,
+            filename="voice.ogg",
+            mime_type="audio/ogg",
+            language="amharic",
+        )
+        return llm_transcript
     except Exception as e:
         logger.error(f"Voice transcription error: {e}")
         return ""
@@ -1810,7 +1549,6 @@ async def root_health():
         "supabase_connected": bool(supabase),
         "gemini_primary_connected": bool(GEMINI_API_KEY),
         "groq_fallback_connected": bool(GROQ_API_KEY),
-        "addis_connected": bool(ADDIS_API_KEY),
         "telegram_connected": bool(TELEGRAM_BOT_TOKEN),
         "webhook_secured": bool(TELEGRAM_WEBHOOK_SECRET),
     }
@@ -4212,7 +3950,6 @@ async def ai_voice_call_webhook(bot_token: str, request: Request):
     data = await request.json()
     caller_phone = data.get("caller_phone") or data.get("From", "Unknown Caller")
     spoken_text = data.get("spoken_text") or data.get("SpeechResult", "")
-    lang = str(data.get("language") or "amharic").strip().lower()
 
     store, err_reason = await _get_voice_enabled_store(bot_token)
     if not store:
@@ -4245,20 +3982,13 @@ async def ai_voice_call_webhook(bot_token: str, request: Request):
 
     await _log_phone_call_lead(bot_token, caller_phone, f"{spoken_text} -> {ai_response}")
 
-    audio_base64 = None
-    if ADDIS_API_KEY and lang in ("amharic", "oromo"):
-        tts_bytes, _ = await synthesize_addis_speech_bytes(text=ai_response, language=lang, output_format="mp3_44100")
-        if tts_bytes:
-            audio_base64 = base64.b64encode(tts_bytes).decode("utf-8")
-
     return {
         "status": "success",
         "store_name": store_name,
         "caller_phone": caller_phone,
         "ai_reply_text": ai_response,
         "tts_ready": True,
-        "addis_tts_ready": bool(ADDIS_API_KEY),
-        "audio_base64": audio_base64,
+        "audio_base64": None,
     }
 
 
@@ -5100,230 +4830,268 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             await update.effective_message.reply_text(phone_ai_reply, parse_mode="Markdown")
             return
 
-    user_store_context = ""
-    if supabase:
-        try:
-            st_res = await asyncio.to_thread(
-                lambda: supabase.table("stores").select("store_name, plan_tier, business_phone").eq("owner_telegram_id", user_id).execute()
-            )
-            if st_res.data:
-                st_lines = [
-                    f"- Store: {s.get('store_name')} (Tier {s.get('plan_tier', 1)}, Phone: {s.get('business_phone') or 'N/A'})"
-                    for s in st_res.data[:5]
-                ]
-                user_store_context = "User's Registered Nexa Stores:\n" + "\n".join(st_lines)
-        except Exception as e:
-            logger.debug(f"Master AI user context lookup skipped: {e}")
+    if not _has_any_llm_key():
+        await start_command(update, context)
+        return
 
-    master_ai_prompt = f"""
-    You are Nexa AI — the intelligent Master Assistant, Business Mentor, and Platform Guide for the Nexa AI Commerce Platform.
-    Your job is to answer ANY text question the user asks (business strategy, marketing, pricing, sales, legal/licensing/tax guidance, product ideas, technology, or general questions) AND guide them clearly on how to use every Nexa bot feature and command whenever helpful.
-
-    Nexa Bot Commands & Capabilities You Know Completely:
-    - /start : Main menu, subscription/trial status, and quick buttons.
-    - /advice : Interactive Business & Strategy Chat Advisor (any sector, pricing, growth, legal compliance, capital).
-    - /register : Step-by-step wizard (6 steps + phone) to create & connect a new AI sales/support bot with a @BotFather token.
-    - /mybots : View registered bots, plan tiers, phone numbers, voice status, and Tier 4 exclusive call links.
-    - /leads : View customer leads, phone numbers, timestamps, and one-by-one conversation logs.
-    - /summary & /weekly_summary : View visitor counts, subscriptions, and weekly performance summaries.
-    - /update : Select a store, view its past/current inventory, and update the catalog/inventory text (`/update` or `/update <new catalog>`).
-    - /setphone : Register or update a business phone number (`09...` or `07...`).
-    - /stopvoice & /startvoice : Pause or resume Tier 4 AI Voice Concierge.
-    - /upgrade or /pay : Upgrade plan across Tier 1 (1,000 ETB), Tier 2 (2,500 ETB), Tier 3 (5,000 ETB), and Tier 4 Foreign Client English Voice Concierge (7,000 ETB), then upload Telebirr receipt screenshot for AI-OCR or manual review.
-    - /partner : Join the 25% (1/4) referral commission affiliate program and get your referral link.
-    - /support : Open a support ticket directly to the Nexa team.
-    - /audit : Run self-healing webhook & store configuration diagnostic.
-
-    {user_store_context}
-
-    Response Rules:
-    - Write in clear, natural, helpful, grammatically accurate Ethiopian Amharic (or match the user's language if they write in clear English).
-    - First directly and thoughtfully answer what the user asked using AI reasoning.
-    - Embed exact runnable slash commands like `/pay`, `/update`, `/register`, `/mybots`, `/leads`, `/setphone`, and `/support` directly inside the text just like `/pay` so users can tap/run them effortlessly without lag.
-    - Never use awkward machine-translated words, English filler in Amharic replies, or meta-commentary about AI techniques.
-    """
-
-    await update.effective_message.reply_chat_action("typing")
-    ai_answer = "ሰላም! ጥያቄዎን ተቀብያለሁ — ካታሎግ/ኢንቬንቶሪ ለማዘመን /update ፣ ለመክፈል /pay ፣ ቦት ለመፍጠር /register ይጠቀሙ።"
-    if _has_any_llm_key():
-        try:
-            raw_ai_answer = await generate_ai_text(
-                prompt=text_msg,
-                system_instruction=master_ai_prompt,
-                temperature=0.6,
-                max_output_tokens=900,
-            )
-            ai_answer = await self_verify_and_polish_reply(
-                draft_reply=raw_ai_answer,
-                user_question=text_msg,
-                store_name="Nexa AI Master Bot",
-                inventory_data=master_ai_prompt[:1500],
-                customer_lang="amharic",
-            )
-        except Exception as master_ai_err:
-            logger.error(f"Master AI text answer error: {master_ai_err}")
-
-    guide_keyboard = [
-        [InlineKeyboardButton("⚡ የንግድ ቻት አማካሪ (/advice)", callback_data="business_advice_menu"),
-         InlineKeyboardButton("📦 ኢንቬንቶሪ ያዘምኑ (/update)", callback_data="start_update_inventory")],
-        [InlineKeyboardButton("🤖 ቦት ፍጠር (/register)", callback_data="start_register"),
-         InlineKeyboardButton("🚀 ዕቅድ አሻሽል (/pay)", callback_data="buy_pro")],
-    ]
-    await update.effective_message.reply_text(
-        ai_answer,
-        reply_markup=InlineKeyboardMarkup(guide_keyboard),
-        parse_mode="Markdown",
+    system_prompt = (
+        "You are Nexa AI Master Assistant and Business Advisor. Analyze the user's intent from their Amharic or English message. "
+        "If they ask about business growth, sales, pricing, profit, licensing/tax compliance, or strategy, classify as 'advice'. "
+        "Otherwise guide them smoothly to the right command (/advice, /mybots, /leads, /summary, /support, /register, /upgrade, /partner, /setphone, /update). "
+        "CRITICAL AMHARIC RULE: Write 'reply' strictly in polished, natural, fluent, grammatically flawless, and spelling-accurate Ethiopian Amharic. "
+        "Never use awkward spelling (like 'የነግድ ማስተዳደርአ'), English filler, or meta-commentary about AI or persuasion techniques. "
+        "Classify into: 'advice', 'mybots', 'leads', 'summary', 'weekly', 'support', 'register', 'upgrade', 'partner', 'setphone', 'update', 'general'. "
+        'Return strictly valid JSON: {"intent": "category", "reply": "polished, natural Amharic response guiding them clearly"}'
     )
+    try:
+        raw_ai = await generate_ai_text(
+            prompt=text_msg,
+            system_instruction=system_prompt,
+            temperature=0.45,
+            max_output_tokens=450,
+            json_mode=True,
+        )
+        cleaned_ai = re.sub(r"```json\s*|\s*```", "", raw_ai).strip()
+        parsed_intent = json.loads(cleaned_ai)
+        intent_key = str(parsed_intent.get("intent") or "general").lower()
+        guide_reply = str(parsed_intent.get("reply") or "").strip()
+
+        if intent_key == "advice":
+            await generate_professor_economic_advice(update, context, text_msg)
+            return
+
+        cmd_map = {
+            "mybots": my_bots_command,
+            "leads": leads_command,
+            "summary": summary_command,
+            "weekly": weekly_summary_command,
+            "support": support_command,
+            "register": register_start,
+            "upgrade": upgrade_command,
+            "partner": partner_command,
+            "setphone": setphone_command,
+            "update": update_command,
+        }
+        if guide_reply:
+            await update.effective_message.reply_text(guide_reply, parse_mode="Markdown")
+        if intent_key in cmd_map and not guide_reply:
+            await cmd_map[intent_key](update, context)
+        elif not guide_reply:
+            await start_command(update, context)
+    except Exception as e:
+        logger.debug(f"Master text intent routing fallback: {e}")
+        await start_command(update, context)
 
 
-async def handle_master_voice_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Transcribes voice notes sent to the master bot via Addis/Gemini/Groq STT and routes into chat/advice."""
-    if not update.message or not update.message.voice:
+async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handles voice notes sent to the master bot: transcribes and routes to business advisor or AI guide."""
+    voice_obj = update.message.voice or update.message.audio
+    if not voice_obj:
         return
-    voice_id = update.message.voice.file_id
-    transcript = await transcribe_telegram_voice(TELEGRAM_BOT_TOKEN, voice_id)
+
+    transcript = await transcribe_telegram_voice(TELEGRAM_BOT_TOKEN, voice_obj.file_id)
     if not transcript:
-        await update.effective_message.reply_text("⚠️ የድምጽ መልዕክቱን መረዳት አልተቻለም። እባክዎ በድጋሚ ይሞክሩ ወይም በጽሑፍ ይጻፉ።")
+        await update.effective_message.reply_text("⚠️ የድምጽ መልዕክቱን በትክክል መረዳት አልተቻለም። እባክዎ በድጋሚ ይሞክሩ ወይም በጽሑፍ ይጻፉ።")
         return
 
-    await update.effective_message.reply_text(f"🎙️ **የተሰማ ድምጽ:** _{transcript}_", parse_mode="Markdown")
+    await update.effective_message.reply_text(f"🎙️ **የተሰማ ድምጽ:** _{safe_escape_html(transcript)}_", parse_mode="Markdown")
+
     if context.user_data.get("advice_step") == "mentoring_active":
         await generate_professor_economic_advice(update, context, transcript)
-    else:
-        update.message._text = transcript
-        await handle_text_message(update, context)
+        return
+
+    if _has_any_llm_key():
+        advice_prompt = (
+            f"A user sent this voice note to Nexa AI: '{transcript}'. "
+            "Write strictly in natural, fluent, grammatically flawless Ethiopian Amharic with zero spelling mistakes or awkward phrasing. "
+            "Give a direct, helpful, practical business or platform response in Amharic without mentioning internal AI mechanics."
+        )
+        try:
+            reply_txt = await generate_ai_text(
+                prompt=advice_prompt,
+                temperature=0.6,
+                max_output_tokens=600,
+            )
+            await update.effective_message.reply_text(reply_txt, parse_mode="Markdown")
+            return
+        except Exception as e:
+            logger.error(f"Voice AI reply error: {e}")
+
+    await start_command(update, context)
 
 
-if telegram_app:
-    conv_handler = ConversationHandler(
-        entry_points=[
-            CommandHandler("register", register_start),
-            CallbackQueryHandler(register_start, pattern="^start_register$"),
-            CommandHandler("setphone", setphone_command),
-            CommandHandler("update", update_command),
-            CallbackQueryHandler(update_command, pattern="^start_update_inventory$"),
-        ],
-        states={
-            STORE_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_store_name)],
-            INDUSTRY: [
-                CallbackQueryHandler(receive_industry, pattern="^ind_"),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_industry),
-            ],
-            UI_THEME: [
-                CallbackQueryHandler(receive_ui_theme, pattern="^theme_"),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_ui_theme),
-            ],
-            PLAN_TIER: [
-                CallbackQueryHandler(receive_plan_tier, pattern="^tier_"),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_plan_tier),
-            ],
-            INVENTORY: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_inventory)],
-            BOT_TOKEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_bot_token)],
-            STORE_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_store_phone)],
-            CHANGE_PHONE: [
-                CallbackQueryHandler(select_phone_bot_callback, pattern="^change_phone_bot_"),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_updated_phone),
-            ],
-            EDIT_INVENTORY: [
+# -------------------------------------------------------------------
+# FastAPI Webhook & Lifespan Lifecycle Management
+# -------------------------------------------------------------------
+@app.on_event("startup")
+async def startup_event():
+    global http_client
+    http_client = httpx.AsyncClient(timeout=20.0)
+
+    if telegram_app:
+        conv_handler = ConversationHandler(
+            entry_points=[
+                CommandHandler("register", register_start),
+                CommandHandler("update", update_command),
+                CallbackQueryHandler(register_start, pattern="^start_register$"),
                 CallbackQueryHandler(select_inventory_bot_callback, pattern="^upd_inv_"),
-                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_updated_inventory),
             ],
-        },
-        fallbacks=[CommandHandler("cancel", cancel_registration)],
-        per_message=False,
-    )
+            states={
+                STORE_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_store_name)],
+                INDUSTRY: [CallbackQueryHandler(receive_industry, pattern="^ind_.*")],
+                UI_THEME: [CallbackQueryHandler(receive_ui_theme, pattern="^theme_.*")],
+                PLAN_TIER: [CallbackQueryHandler(receive_plan_tier, pattern="^tier_.*")],
+                INVENTORY: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_inventory)],
+                BOT_TOKEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_bot_token)],
+                STORE_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_store_phone)],
+                EDIT_INVENTORY: [
+                    CallbackQueryHandler(select_inventory_bot_callback, pattern="^upd_inv_"),
+                    MessageHandler(filters.TEXT & ~filters.COMMAND, receive_updated_inventory),
+                ],
+            },
+            fallbacks=[
+                CommandHandler("cancel", cancel_registration),
+                CommandHandler("start", start_command),
+                CommandHandler("register", register_start),
+                CommandHandler("update", update_command),
+            ],
+            per_user=True,
+            per_chat=True,
+        )
 
-    telegram_app.add_handler(CommandHandler("start", start_command))
-    telegram_app.add_handler(CommandHandler("advice", business_advice_command))
-    telegram_app.add_handler(CommandHandler("support", support_command))
-    telegram_app.add_handler(CommandHandler("partner", partner_command))
-    telegram_app.add_handler(CommandHandler("upgrade", upgrade_command))
-    telegram_app.add_handler(CommandHandler("pay", upgrade_command))
-    telegram_app.add_handler(CommandHandler("leads", leads_command))
-    telegram_app.add_handler(CommandHandler("audit", audit_command))
-    telegram_app.add_handler(CommandHandler("summary", summary_command))
-    telegram_app.add_handler(CommandHandler("weekly_summary", weekly_summary_command))
-    telegram_app.add_handler(CommandHandler("mybots", my_bots_command))
-    telegram_app.add_handler(CommandHandler("stopvoice", stop_voice_command))
-    telegram_app.add_handler(CommandHandler("startvoice", start_voice_command))
-    telegram_app.add_handler(conv_handler)
-    telegram_app.add_handler(CallbackQueryHandler(button_handler))
-    telegram_app.add_handler(MessageHandler(filters.PHOTO & filters.CaptionRegex(r"/addmedia"), handle_media_upload))
-    telegram_app.add_handler(MessageHandler(filters.VIDEO & filters.CaptionRegex(r"/addmedia"), handle_media_upload))
-    telegram_app.add_handler(MessageHandler(filters.PHOTO, handle_receipt_photo))
-    telegram_app.add_handler(MessageHandler(filters.VOICE, handle_master_voice_note))
-    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+        phone_conv_handler = ConversationHandler(
+            entry_points=[
+                CommandHandler("setphone", setphone_command),
+                CallbackQueryHandler(select_phone_bot_callback, pattern="^change_phone_bot_"),
+            ],
+            states={
+                CHANGE_PHONE: [
+                    CallbackQueryHandler(select_phone_bot_callback, pattern="^change_phone_bot_"),
+                    MessageHandler(filters.TEXT & ~filters.COMMAND, receive_updated_phone),
+                ],
+            },
+            fallbacks=[CommandHandler("cancel", cancel_registration), CommandHandler("start", start_command)],
+            per_user=True,
+            per_chat=True,
+        )
+
+        telegram_app.add_handler(conv_handler)
+        telegram_app.add_handler(phone_conv_handler)
+        telegram_app.add_handler(CommandHandler("start", start_command))
+        telegram_app.add_handler(CommandHandler("advice", business_advice_command))
+        telegram_app.add_handler(CommandHandler("support", support_command))
+        telegram_app.add_handler(CommandHandler("partner", partner_command))
+        telegram_app.add_handler(CommandHandler("mybots", my_bots_command))
+        telegram_app.add_handler(CommandHandler("upgrade", upgrade_command))
+        telegram_app.add_handler(CommandHandler("pay", upgrade_command))
+        telegram_app.add_handler(CommandHandler("leads", leads_command))
+        telegram_app.add_handler(CommandHandler("summary", summary_command))
+        telegram_app.add_handler(CommandHandler("weekly", weekly_summary_command))
+        telegram_app.add_handler(CommandHandler("audit", audit_command))
+        telegram_app.add_handler(CommandHandler("stopvoice", stop_voice_command))
+        telegram_app.add_handler(CommandHandler("startvoice", start_voice_command))
+        telegram_app.add_handler(MessageHandler((filters.PHOTO | filters.VIDEO) & filters.CaptionRegex(r"^/addmedia"), handle_media_upload))
+        telegram_app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, handle_receipt_photo))
+        telegram_app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_message))
+        telegram_app.add_handler(CallbackQueryHandler(button_handler))
+        telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+
+        await telegram_app.initialize()
+        await telegram_app.start()
+
+        if RENDER_EXTERNAL_URL:
+            webhook_url = f"{RENDER_EXTERNAL_URL}/webhook"
+            try:
+                wh_payload = {"url": webhook_url, "drop_pending_updates": False}
+                if TELEGRAM_WEBHOOK_SECRET:
+                    wh_payload["secret_token"] = TELEGRAM_WEBHOOK_SECRET
+                wh_resp = await http_client.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook", json=wh_payload)
+                if wh_resp.json().get("ok"):
+                    logger.info(f"✅ Master Bot Webhook automatically synced to: {webhook_url}")
+            except Exception as e:
+                logger.error(f"Master webhook sync failed: {e}")
+
+    if supabase and http_client:
+        try:
+            stores_res = await asyncio.to_thread(lambda: supabase.table("stores").select("bot_token").execute())
+            for s in (stores_res.data or []):
+                bt = s.get("bot_token")
+                if bt:
+                    tenant_wh = f"{RENDER_EXTERNAL_URL}/tenant-webhook/{bt}"
+                    try:
+                        await http_client.post(f"https://api.telegram.org/bot{bt}/setWebhook", json={"url": tenant_wh}, timeout=4.0)
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.error(f"Tenant webhook sync failed on startup: {e}")
 
 
-# -------------------------------------------------------------------
-# Master Bot & Tenant Bot Webhook Routes
-# -------------------------------------------------------------------
+@app.on_event("shutdown")
+async def shutdown_event():
+    global http_client
+    if telegram_app:
+        await telegram_app.stop()
+        await telegram_app.shutdown()
+    if http_client:
+        await http_client.aclose()
+
+
 @app.post("/webhook")
-async def master_webhook(request: Request):
-    """Receives updates for the master Nexa Telegram bot."""
+async def telegram_master_webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(None)):
     if not telegram_app:
-        raise HTTPException(status_code=503, detail="Master bot not configured")
+        raise HTTPException(status_code=503, detail="Master Telegram bot is not configured")
 
     if TELEGRAM_WEBHOOK_SECRET:
-        header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-        if not hmac.compare_digest(header_secret.encode("utf-8"), TELEGRAM_WEBHOOK_SECRET.encode("utf-8")):
-            raise HTTPException(status_code=403, detail="Invalid webhook secret")
+        if not x_telegram_bot_api_secret_token or not hmac.compare_digest(
+            x_telegram_bot_api_secret_token.encode("utf-8"),
+            TELEGRAM_WEBHOOK_SECRET.encode("utf-8"),
+        ):
+            raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret token")
 
-    payload = await request.json()
-    update = Update.de_json(payload, telegram_app.bot)
+    data = await request.json()
+    update = Update.de_json(data, telegram_app.bot)
     await telegram_app.process_update(update)
-    return {"ok": True}
+    return {"status": "ok"}
 
 
 @app.post("/tenant-webhook/{bot_token}")
-async def tenant_webhook(bot_token: str, request: Request):
-    """Handles customer messages, photos, and voice notes for individual merchant bots."""
+async def tenant_bot_webhook(bot_token: str, request: Request):
+    """Handles customer messages sent to any merchant's custom AI store bot."""
+    data = await request.json()
+
     if not supabase:
-        return {"ok": True}
+        return {"status": "error", "message": "Database unavailable"}
 
-    payload = await request.json()
-    message = payload.get("message") or payload.get("edited_message")
-    if not message:
-        return {"ok": True}
+    store = None
+    try:
+        res = await asyncio.to_thread(
+            lambda: supabase.table("stores").select("*").eq("bot_token", bot_token).execute()
+        )
+        if res.data:
+            store = res.data[0]
+    except Exception as e:
+        logger.error(f"Tenant store lookup error: {e}")
+        return {"status": "error"}
 
-    chat = message.get("chat") or {}
-    from_user = message.get("from") or {}
-    chat_id = chat.get("id")
-    if not chat_id:
-        return {"ok": True}
+    if not store:
+        return {"status": "not_found"}
 
-    visitor_id = str(from_user.get("id") or chat_id)
-    visitor_name = (
-        f"{from_user.get('first_name') or ''} {from_user.get('last_name') or ''}".strip()
-        or from_user.get("username")
-        or f"User {visitor_id}"
-    )
-
-    store_res = await asyncio.to_thread(
-        lambda: supabase.table("stores").select("*").eq("bot_token", bot_token).limit(1).execute()
-    )
-    if not store_res.data:
-        return {"ok": True}
-
-    store = store_res.data[0]
+    owner_id = str(store["owner_telegram_id"])
+    has_access = await verify_active_access(owner_id)
     store_name = store.get("store_name", "Nexa Store")
     inventory_data = store.get("inventory_data", "")
-    tier_num = int(store.get("plan_tier") or 1)
-    owner_id = str(store.get("owner_telegram_id") or "")
+    ui_theme = store.get("ui_theme", "executive")
+    plan_tier = int(store.get("plan_tier") or 1)
+    tier_info = TIER_CONFIG.get(plan_tier, TIER_CONFIG[1])
 
-    has_access = await verify_active_access(owner_id) if owner_id else True
-    if not has_access and http_client:
-        await http_client.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": "⚠️ የዚህ መደብር የአገልግሎት ጊዜ አልቋል። እባክዎ የመደብሩን ባለቤት ያነጋግሩ።",
-            },
-        )
-        return {"ok": True}
+    msg = data.get("message") or data.get("edited_message") or {}
+    chat_id = msg.get("chat", {}).get("id")
+    if not chat_id:
+        return {"status": "ignored"}
 
-    if owner_id:
-        await deduct_credit(owner_id)
+    visitor_user = msg.get("from") or {}
+    visitor_id = str(visitor_user.get("id") or chat_id)
+    visitor_name = f"{visitor_user.get('first_name', '')} {visitor_user.get('last_name', '')}".strip() or f"User {visitor_id}"
 
     try:
         await asyncio.to_thread(
@@ -5333,128 +5101,193 @@ async def tenant_webhook(bot_token: str, request: Request):
                 "last_seen": datetime.now(timezone.utc).isoformat(),
             }, on_conflict="bot_token,chat_id").execute()
         )
-    except Exception as vis_err:
-        logger.debug(f"Tenant visitor upsert skipped: {vis_err}")
+    except Exception as e:
+        logger.error(f"Tenant visitor log error: {e}")
 
-    user_query_text = (message.get("text") or message.get("caption") or "").strip()
-    if not user_query_text and message.get("voice") and http_client:
-        voice_fid = message["voice"].get("file_id")
-        if voice_fid:
-            user_query_text = await transcribe_telegram_voice(bot_token, voice_fid)
+    if not has_access:
+        if http_client:
+            await http_client.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
+                "chat_id": chat_id,
+                "text": (
+                    f"⚠️ **{store_name}**\n"
+                    f"የዚህ ቦት የነጻ የሙከራ ወይም የአባልነት ጊዜ ተጠናቋል። እባክዎ የቦቱን ባለቤት ያነጋግሩ።"
+                ),
+                "parse_mode": "Markdown",
+            })
+        return {"status": "subscription_expired"}
 
-    if not user_query_text:
-        user_query_text = "ሰላም! ስለ ምርቶችዎ መረጃ እፈልጋለሁ።"
+    credit_ok = await deduct_credit(owner_id)
+    if not credit_ok:
+        if http_client:
+            await http_client.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
+                "chat_id": chat_id,
+                "text": f"⚠️ የ **{store_name}** ወርሃዊ የAI ገደብ ተጠናቋል። እባክዎ የመደብሩን ባለቤት ያሳውቁ።",
+            })
+        return {"status": "credits_exhausted"}
 
-    phone_found_match = re.search(r"(?:\+251|0)[79]\d{8}", user_query_text.replace(" ", ""))
-    extracted_phone = phone_found_match.group(0) if phone_found_match else None
+    user_text = (msg.get("text") or msg.get("caption") or "").strip()
 
-    history_rows = []
-    try:
-        hist_res = await asyncio.to_thread(
-            lambda: supabase.table("chat_history")
-            .select("role, content")
-            .eq("bot_token", bot_token)
-            .eq("chat_id", str(chat_id))
-            .order("created_at", desc=True)
-            .limit(6)
-            .execute()
+    if not user_text and msg.get("voice"):
+        voice_file_id = msg["voice"].get("file_id")
+        if voice_file_id:
+            user_text = await transcribe_telegram_voice(bot_token, voice_file_id)
+
+    if not user_text and msg.get("contact"):
+        contact_phone = msg["contact"].get("phone_number") or ""
+        contact_name = msg["contact"].get("first_name") or visitor_name
+        if contact_phone:
+            user_text = f"My phone number is {contact_phone} ({contact_name})"
+
+    if not user_text:
+        return {"status": "no_text"}
+
+    extracted_phone = None
+    phone_matches = re.findall(r"(?:\+251|0)[79]\d{8}", user_text.replace(" ", ""))
+    if phone_matches:
+        extracted_phone = phone_matches[0]
+
+    foreign_visitor = is_foreign_phone_or_client(
+        raw_phone=extracted_phone or "",
+        raw_text=user_text,
+    )
+
+    history_messages: list[dict] = []
+    if supabase:
+        try:
+            hist_res = await asyncio.to_thread(
+                lambda: supabase.table("chat_history")
+                .select("role, content")
+                .eq("bot_token", bot_token)
+                .eq("chat_id", str(chat_id))
+                .order("created_at", desc=True)
+                .limit(6)
+                .execute()
+            )
+            for row in reversed(hist_res.data or []):
+                history_messages.append({"role": row.get("role", "user"), "content": row.get("content", "")})
+        except Exception as e:
+            logger.debug(f"Tenant history load skipped: {e}")
+
+    theme_styles = {
+        "executive": "Speak as an executive VIP concierge with calm authority, clarity, and polish.",
+        "sales": "Speak as a high-trust conversion specialist who highlights value, product fit, and clear next steps.",
+        "friendly": "Speak warmly, politely, and conversationally like a helpful store host.",
+        "energetic": "Speak with lively, upbeat enthusiasm and clear momentum.",
+        "minimalist": "Keep responses crisp, structured, and directly to the point.",
+    }
+    persona_style = theme_styles.get(ui_theme, theme_styles["executive"])
+
+    if plan_tier >= 4 and foreign_visitor:
+        lang_instruction = (
+            "Respond strictly in fluent, warm, natural, grammatically flawless English. "
+            "Never use Amharic or Oromo in this reply because this is a foreign/international client."
         )
-        history_rows = list(reversed(hist_res.data or []))
-    except Exception as hist_err:
-        logger.debug(f"Chat history fetch skipped: {hist_err}")
-
-    tenant_system_prompt = f"""
-    You are the AI Sales & Customer Assistant for '{store_name}' (Tier {tier_num}).
-    Respond in clear, natural, helpful, grammatically accurate Ethiopian Amharic (unless the customer clearly writes in English).
-    Ground your answers strictly in this store's catalog below. Never invent prices or items not present in the catalog.
-    If the customer shares a phone number, thank them and confirm we have noted their contact details for follow-up.
-
-    Store Catalog:
-    {inventory_data}
-    """
+        customer_lang_label = "english"
+    else:
+        lang_instruction = (
+            "Respond in refined, natural, fluent, grammatically flawless Ethiopian Amharic with zero spelling or awkward machine-translation mistakes "
+            "(unless the customer clearly writes in English or Afaan Oromo, in which case reply cleanly in that language)."
+        )
+        customer_lang_label = "amharic"
 
     ai_reply = f"ሰላም! ወደ {store_name} እንኳን ደህና መጡ። በምን ልረዳዎ እችላለሁ?"
     if _has_any_llm_key():
+        sys_prompt = (
+            f"You are the AI Sales & Customer Assistant for {store_name} ({tier_info['name']}). "
+            f"{persona_style} {lang_instruction} "
+            "Answer accurately using ONLY the store's catalog below. Do not invent prices or items not present in the catalog. "
+            "If the customer is interested in buying or booking and has not shared their phone number yet, politely ask for their phone number so the team can follow up.\n\n"
+            f"Store Catalog:\n{inventory_data}"
+        )
         try:
-            draft = await generate_ai_text(
-                prompt=user_query_text,
-                system_instruction=tenant_system_prompt,
-                history_messages=history_rows,
-                temperature=0.5,
+            draft_reply = await generate_ai_text(
+                prompt=user_text,
+                system_instruction=sys_prompt,
+                history_messages=history_messages,
+                temperature=0.55,
                 max_output_tokens=650,
             )
             ai_reply = await self_verify_and_polish_reply(
-                draft_reply=draft,
-                user_question=user_query_text,
+                draft_reply=draft_reply,
+                user_question=user_text,
                 store_name=store_name,
                 inventory_data=inventory_data,
-                customer_lang="amharic",
+                customer_lang=customer_lang_label,
             )
         except Exception as e:
-            logger.error(f"Tenant AI reply error: {e}")
+            logger.error(f"Tenant AI generation error: {e}")
 
-    try:
-        now_iso = datetime.now(timezone.utc).isoformat()
-        await asyncio.to_thread(
-            lambda: supabase.table("chat_history").insert([
-                {"bot_token": bot_token, "chat_id": str(chat_id), "role": "user", "content": user_query_text, "created_at": now_iso},
-                {"bot_token": bot_token, "chat_id": str(chat_id), "role": "assistant", "content": ai_reply, "created_at": now_iso},
-            ]).execute()
-        )
-    except Exception as ch_err:
-        logger.debug(f"Chat history insert skipped: {ch_err}")
+    if supabase:
+        try:
+            await asyncio.to_thread(
+                lambda: supabase.table("chat_history").insert([
+                    {"bot_token": bot_token, "chat_id": str(chat_id), "role": "user", "content": user_text},
+                    {"bot_token": bot_token, "chat_id": str(chat_id), "role": "assistant", "content": ai_reply},
+                ]).execute()
+            )
+        except Exception as e:
+            logger.debug(f"Tenant chat history save skipped: {e}")
 
-    await append_one_by_one_lead_conversation(
-        bot_token=bot_token,
-        visitor_id=visitor_id,
-        visitor_name=visitor_name,
-        phone_number=extracted_phone,
-        user_turn=user_query_text,
-        ai_turn=ai_reply,
-        is_foreign=is_foreign_phone_or_client(raw_phone=extracted_phone or "", raw_text=user_query_text),
-    )
-
-    if http_client:
-        await http_client.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": ai_reply,
-                "parse_mode": "Markdown",
-            },
+        asyncio.create_task(
+            append_one_by_one_lead_conversation(
+                bot_token=bot_token,
+                visitor_id=str(chat_id),
+                visitor_name=visitor_name,
+                phone_number=extracted_phone,
+                user_turn=user_text,
+                ai_turn=ai_reply,
+                is_foreign=foreign_visitor,
+            )
         )
 
-    return {"ok": True}
-
-
-# -------------------------------------------------------------------
-# Application Lifecycle (Startup & Shutdown)
-# -------------------------------------------------------------------
-@app.on_event("startup")
-async def on_startup():
-    global http_client
-    http_client = httpx.AsyncClient(timeout=25.0)
-    if telegram_app:
-        await telegram_app.initialize()
-        await telegram_app.start()
-        if RENDER_EXTERNAL_URL and TELEGRAM_BOT_TOKEN:
-            wh_url = f"{RENDER_EXTERNAL_URL}/webhook"
-            try:
-                await http_client.post(
-                    f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook",
-                    json={"url": wh_url, "secret_token": TELEGRAM_WEBHOOK_SECRET or None},
-                )
-                logger.info(f"✅ Master Telegram webhook registered at {wh_url}")
-            except Exception as e:
-                logger.error(f"Master webhook registration error: {e}")
-
-
-@app.on_event("shutdown")
-async def on_shutdown():
-    global http_client
-    if telegram_app:
-        await telegram_app.stop()
-        await telegram_app.shutdown()
     if http_client:
-        await http_client.aclose()
-        http_client = None
+        try:
+            await http_client.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": ai_reply,
+                    "parse_mode": "Markdown",
+                },
+            )
+        except Exception as md_err:
+            logger.debug(f"Markdown send fallback to plain text: {md_err}")
+            await http_client.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": ai_reply,
+                },
+            )
+
+    if tier_info.get("allows_photos") and supabase:
+        try:
+            media_res = await asyncio.to_thread(
+                lambda: supabase.table("property_media").select("*").eq("bot_token", bot_token).limit(5).execute()
+            )
+            for m_item in (media_res.data or []):
+                tag = str(m_item.get("item_tag") or "").lower()
+                if tag and tag in user_text.lower() and m_item.get("file_id"):
+                    m_type = m_item.get("media_type", "photo")
+                    if m_type == "video" and tier_info.get("allows_videos"):
+                        await http_client.post(
+                            f"https://api.telegram.org/bot{bot_token}/sendVideo",
+                            json={
+                                "chat_id": chat_id,
+                                "video": m_item["file_id"],
+                                "caption": m_item.get("caption") or "",
+                            },
+                        )
+                    else:
+                        await http_client.post(
+                            f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                            json={
+                                "chat_id": chat_id,
+                                "photo": m_item["file_id"],
+                                "caption": m_item.get("caption") or "",
+                            },
+                        )
+        except Exception as media_err:
+            logger.debug(f"Tenant media dispatch skipped: {media_err}")
+
+    return {"status": "ok"}
