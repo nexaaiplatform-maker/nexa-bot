@@ -940,6 +940,51 @@ async def self_verify_and_polish_reply(
         return cleaned
 
 
+DIRECT_UNDERSTANDING_PROMPT = """
+You are a sharp, grounded assistant talking directly to the user in a natural text conversation.
+
+How to understand and reply:
+1. Read the user's message and chat history carefully—understand what they actually mean even if there are typos, short phrases, or shifting topics.
+2. Answer directly and clearly first. No filler, no robotic intros, no repeating menus unless asked, and no talking about your own rules or internal process.
+3. Match the user's language naturally (Amharic, English, or Oromo). Keep Amharic natural, clear, and easy to read—like someone who genuinely gets what you're saying.
+4. Stay strictly truthful to any store catalog, facts, or numbers provided. If something is missing or unclear, say so plainly and ask one quick, helpful question.
+5. Keep replies concise for a phone screen using short paragraphs or clean bullets when helpful.
+""".strip()
+
+
+async def answer_directly_with_ai(
+    prompt: str,
+    role_context: str = "",
+    history_messages: list[dict] | None = None,
+    temperature: float = 0.55,
+    max_output_tokens: int = 650,
+    fallback_text: str = "ይቅርታ፣ አሁን ምላሽ ማዘጋጀት አልተቻለም። እባክዎ እንደገና ይሞክሩ።",
+) -> str:
+    """Single-pass direct AI response helper without extra rewrite passes or fluff."""
+    if not _has_any_llm_key():
+        return fallback_text
+
+    system_instruction = (
+        f"{DIRECT_UNDERSTANDING_PROMPT}\n\n{role_context}".strip()
+        if role_context
+        else DIRECT_UNDERSTANDING_PROMPT
+    )
+
+    try:
+        reply = await generate_ai_text(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            history_messages=history_messages or [],
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+        )
+        cleaned = str(reply or "").strip()
+        return cleaned if cleaned else fallback_text
+    except Exception as e:
+        logger.error(f"Direct AI reply error: {e}")
+        return fallback_text
+
+
 def build_merchant_exclusive_call_url(phone: str = "", bot_token: str = "", store_id: str = "") -> str:
     """Builds a dedicated call link scoped strictly to one merchant's phone/bot/store without exposing tokens in URLs."""
     clean_phone = normalize_phone_digits(phone)
